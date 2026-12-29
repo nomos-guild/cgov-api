@@ -1,4 +1,5 @@
 import {
+  getKoiosMaxBodyBytes,
   getKoiosProposalList,
   getKoiosPressureState,
   KOIOS_PUBLIC_MAX_BODY_BYTES,
@@ -11,7 +12,6 @@ import {
   KOIOS_ACCOUNT_UPDATE_HISTORY_PAGE_SIZE,
   KOIOS_DREP_LIST_PAGE_SIZE,
   KOIOS_TX_INFO_BATCH_SIZE,
-  chunkArray,
 } from "./ingestion/sync-utils";
 import type {
   KoiosAccountHistoryEntry,
@@ -49,6 +49,7 @@ export interface TxInfoBatchOptions extends GovernanceProviderOptions {
   includeCerts?: boolean;
   includeScripts?: boolean;
   includeBytecode?: boolean;
+  includeGovernance?: boolean;
 }
 
 const KOIOS_DREP_UPDATES_PAGE_SIZE = 1000;
@@ -877,6 +878,9 @@ function buildTxInfoRequestBody(
   if (typeof options?.includeBytecode === "boolean") {
     body._bytecode = options.includeBytecode;
   }
+  if (typeof options?.includeGovernance === "boolean") {
+    body._governance = options.includeGovernance;
+  }
 
   return body;
 }
@@ -885,15 +889,37 @@ export async function getTxInfoBatch(
   txHashes: string[],
   options?: TxInfoBatchOptions
 ): Promise<KoiosTxInfo[]> {
-  const uniqueTxHashes = Array.from(
-    new Set(txHashes.filter((txHash): txHash is string => Boolean(txHash)))
-  );
-  if (uniqueTxHashes.length === 0) {
-    return [];
-  }
+  return fetchTxBatches<KoiosTxInfo>("/tx_info", txHashes, options);
+}
 
-  const results: KoiosTxInfo[] = [];
-  const batches = chunkArray(uniqueTxHashes, KOIOS_TX_INFO_BATCH_SIZE);
+type TxCborRow = { tx_hash: string; cbor: string | null };
+
+export function getTxCborBatch(txHashes: string[], options?: GovernanceProviderOptions) {
+  return fetchTxBatches<TxCborRow>("/tx_cbor", txHashes, options);
+}
+
+async function fetchTxBatches<T>(
+  endpoint: "/tx_info" | "/tx_cbor",
+  txHashes: string[],
+  options?: TxInfoBatchOptions
+): Promise<T[]> {
+  const buildBody = (hashes: string[]) => endpoint === "/tx_info"
+    ? buildTxInfoRequestBody(hashes, options)
+    : { _tx_hashes: hashes };
+  const maxBytes = getKoiosMaxBodyBytes();
+  const batches: string[][] = [];
+  let current: string[] = [];
+  for (const hash of new Set(txHashes.filter(Boolean))) {
+    if (current.length && (current.length >= KOIOS_TX_INFO_BATCH_SIZE ||
+        Buffer.byteLength(JSON.stringify(buildBody([...current, hash]))) > maxBytes)) {
+      batches.push(current);
+      current = [];
+    }
+    current.push(hash);
+  }
+  if (current.length) batches.push(current);
+
+  const results: T[] = [];
   const txInfoBaseDelayMs = 75;
 
   for (let index = 0; index < batches.length; index += 1) {
@@ -903,14 +929,12 @@ export async function getTxInfoBatch(
     if (index > 0 && delayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
-    const page = await koiosPost<KoiosTxInfo[]>(
-      "/tx_info",
-      buildTxInfoRequestBody(batch, options),
-      toKoiosContext(options)
-    );
-
-    if (page?.length) {
-      results.push(...page);
+    try {
+      const page = await koiosPost<T[]>(endpoint, buildBody(batch), toKoiosContext(options));
+      if (page?.length) results.push(...page);
+    } catch (error) {
+      // CBOR is supplemental: preserve other batches and warn only for missing evidence.
+      if (endpoint !== "/tx_cbor" || options?.signal?.aborted) throw error;
     }
   }
 

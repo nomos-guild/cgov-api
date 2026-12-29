@@ -11,6 +11,7 @@ jest.mock("../src/services/koios", () => ({
   koiosGetAll: (...args: unknown[]) => mockKoiosGetAll(...args),
   getKoiosPressureState: (...args: unknown[]) =>
     mockGetKoiosPressureState(...args),
+  getKoiosMaxBodyBytes: () => 1024,
   KOIOS_PUBLIC_MAX_BODY_BYTES: 1024,
 }));
 
@@ -20,6 +21,7 @@ import {
   getAccountUpdateHistoryBatch,
   getCommitteeInfo,
   getCurrentEpochFromKoios,
+  getTxCborBatch,
   getTxInfoBatch,
   getProposalVotingSummary,
   getDrepInfoBatchFromKoios,
@@ -264,6 +266,29 @@ describe("governanceProvider", () => {
       },
       { source: "test.tx-info" }
     );
+  });
+
+  it("fits governance and CBOR requests within the public byte limit and deduplicates", async () => {
+    const hashes = buildRows(25, index => index.toString(16).padStart(64, "0"));
+    mockKoiosPost.mockResolvedValue([]);
+    await getTxInfoBatch([...hashes, hashes[0]], { includeGovernance: true });
+    await getTxCborBatch([...hashes, hashes[0]]);
+    for (const endpoint of ["/tx_info", "/tx_cbor"]) {
+      const calls = mockKoiosPost.mock.calls.filter(([url]) => url === endpoint);
+      expect(calls.length).toBeGreaterThan(1);
+      expect(calls.flatMap(([, body]) => body._tx_hashes)).toEqual(hashes);
+      for (const [, body] of calls) {
+        expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThanOrEqual(1024);
+        expect(body._governance).toBe(endpoint === "/tx_info" ? true : undefined);
+      }
+    }
+  });
+
+  it("keeps usable CBOR batches when another fails", async () => {
+    const hashes = buildRows(20, index => index.toString(16).padStart(64, "0"));
+    const row = { tx_hash: hashes[19], cbor: "deadbeef" };
+    mockKoiosPost.mockRejectedValueOnce(new Error("timeout")).mockResolvedValueOnce([row]);
+    expect(await getTxCborBatch(hashes)).toEqual([row]);
   });
 
   it("chunks account_info POST bodies under the public max-bytes limit", () => {

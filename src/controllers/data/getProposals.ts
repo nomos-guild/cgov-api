@@ -1,93 +1,36 @@
 import { Request, Response } from "express";
-import { getBlockfrostService } from "../../services";
-import { extractTreasuryWithdrawalAmountFromProposalLike } from "../../services/ingestion/proposalStatus.policy";
+import { koiosGet, koiosGetAll } from "../../services/koios";
+import { extractTreasuryWithdrawalAmount } from "../../services/ingestion/proposalStatus.policy";
+import type { KoiosProposal } from "../../types/koios.types";
 import { formatAxiosLikeError } from "../../utils/format-http-client-error";
 
-type RawGovernanceProposal = {
-  [key: string]: unknown;
-  proposal_type?: unknown;
-  withdrawal?: unknown;
-  proposal_description?: {
-    contents?: unknown;
-  } | null;
-};
-
-function withAggregatedWithdrawalAmount(proposals: unknown[]): unknown[] {
-  return proposals.map((proposal) => {
-    if (!proposal || typeof proposal !== "object") {
-      return proposal;
-    }
-    const aggregate = extractTreasuryWithdrawalAmountFromProposalLike(
-      proposal as RawGovernanceProposal
-    );
-
-    return {
-      ...(proposal as RawGovernanceProposal),
-      withdrawalAmount: aggregate?.toString() ?? null,
-    };
-  });
+function toProposalResponse(row: KoiosProposal) {
+  return {
+    id: row.proposal_id,
+    tx_hash: row.proposal_tx_hash,
+    cert_index: row.proposal_index,
+    governance_type: row.proposal_type.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase(),
+    withdrawalAmount: extractTreasuryWithdrawalAmount(row)?.toString() ?? null,
+  };
 }
 
-/**
- * Get governance action proposals from Blockfrost API.
- *
- * Default behavior: Fetches ALL proposals across all pages automatically.
- * Single page mode: Specify the 'page' parameter to fetch only that specific page.
- *
- * @param req - Express request with query params: count, page, order
- * @param res - Express response
- *
- * Blockfrost API Reference:
- * https://docs.blockfrost.io/#tag/cardano--governance/get/governance/proposals
- */
 export const getProposals = async (req: Request, res: Response) => {
   try {
-    const blockfrost = getBlockfrostService();
-
-    // Parse pagination parameters
-    const count = Math.min(
-      parseInt(req.query.count as string) || 100,
-      100
-    );
-    const order = (req.query.order as string) === "desc" ? "desc" : "asc";
-
-    // If page is specified, return only that page
-    if (req.query.page) {
-      const page = Math.max(parseInt(req.query.page as string), 1);
-      const response = await blockfrost.get("/governance/proposals", {
-        params: { count, page, order },
-      });
-      const proposals = Array.isArray(response.data) ? response.data : [];
-      return res.json(withAggregatedWithdrawalAmount(proposals));
-    }
-
-    // Default: Fetch all pages until no more records
-    const allProposals: any[] = [];
-    let currentPage = 1;
-    let hasMoreData = true;
-
-    while (hasMoreData) {
-      const response = await blockfrost.get("/governance/proposals", {
-        params: {
-          count,
-          page: currentPage,
-          order,
-        },
-      });
-
-      const data = response.data;
-
-      if (Array.isArray(data) && data.length > 0) {
-        allProposals.push(...data);
-        // If we got less than the requested count, we've reached the end
-        hasMoreData = data.length === count;
-        currentPage++;
-      } else {
-        hasMoreData = false;
-      }
-    }
-
-    res.json(withAggregatedWithdrawalAmount(allProposals));
+    const limit = Math.max(1, Math.min(parseInt(String(req.query.count), 10) || 100, 100));
+    const page = Math.max(1, parseInt(String(req.query.page), 10) || 1);
+    const order = req.query.order === "desc" ? "desc" : "asc";
+    const params = {
+      select: "proposal_id,proposal_tx_hash,proposal_index,proposal_type,withdrawal,proposal_description,block_time",
+      // Multiple actions can share both a block and a transaction.
+      order: `block_time.${order},proposal_tx_hash.${order},proposal_index.${order}`,
+    };
+    const context = { source: "data.proposals" };
+    const rows = req.query.page
+      ? await koiosGet<KoiosProposal[]>("/proposal_list", {
+          ...params, limit, offset: (page - 1) * limit,
+        }, context)
+      : await koiosGetAll<KoiosProposal>("/proposal_list", params, context);
+    res.json(rows.map(toProposalResponse));
   } catch (error) {
     console.error("Error fetching proposals:", formatAxiosLikeError(error));
     res.status(500).json({

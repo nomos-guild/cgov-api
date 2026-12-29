@@ -35,7 +35,7 @@ const router = express.Router();
  * /data/proposals:
  *   get:
  *     summary: Get Cardano governance proposals
- *     description: Fetches governance action proposals from Blockfrost API. Default behavior fetches ALL proposals across all pages automatically. Specify the 'page' parameter to fetch only that specific page.
+ *     description: Fetches governance action proposals from Koios. Returns all pages unless 'page' is specified.
  *     tags:
  *       - Governance
  *     parameters:
@@ -66,7 +66,9 @@ const router = express.Router();
  *         content:
  *           application/json:
  *             schema:
- *               $ref: '#/components/schemas/Proposal'
+ *               type: array
+ *               items:
+ *                 $ref: '#/components/schemas/Proposal'
  *       500:
  *         description: Server error
  *         content:
@@ -476,6 +478,38 @@ router.post("/snapshot/rebuild", postTriggerSnapshotRebuild);
 
 // ─── IPFS Upload ────────────────────────────────────────────────────────────
 
+/**
+ * @openapi
+ * /data/ipfs/upload:
+ *   post:
+ *     summary: Upload public vote rationale JSON to IPFS via Pinata
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [json]
+ *             properties:
+ *               json:
+ *                 type: object
+ *     responses:
+ *       200:
+ *         description: Public CID and gateway link
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               required: [success, cid, url]
+ *               properties:
+ *                 success: { type: boolean }
+ *                 cid: { type: string }
+ *                 url: { type: string, format: uri }
+ *       400:
+ *         description: Missing or invalid json field
+ *       500:
+ *         description: Upload not configured or could not be confirmed
+ */
 router.post("/ipfs/upload", postUploadToIpfs);
 
 // ─── GitHub Admin Endpoints ─────────────────────────────────────────────────

@@ -1,12 +1,12 @@
 import type { VoterType } from "@prisma/client";
-import { DRepID, PoolId, TxCBOR } from "@meshsdk/core-cst";
+import { TxCBOR } from "@meshsdk/core-cst";
+import { bech32 } from "bech32";
 import { prisma } from "./prisma";
-import { getBlockfrostService } from "./blockfrost";
 import { koiosGet, koiosPost } from "./koios";
-import { getTxInfoBatch } from "./governanceProvider";
+import { getTxCborBatch, getTxInfoBatch } from "./governanceProvider";
 import { processInParallel } from "./ingestion/parallel";
 import { getKoiosCurrentEpoch } from "./ingestion/sync-utils";
-import type { KoiosTxInfo } from "../types/koios.types";
+import { normalizeDrepIdToCip129 } from "../utils/drep-id";
 import type {
   ResponderRole,
   SurveyLinkedActionId,
@@ -37,9 +37,9 @@ function getSurveyTallyKoiosConcurrency(): number {
 }
 
 type VoteCoreEntry = {
-  voter?: unknown;
-  govActionId?: unknown;
-  votingProcedure?: unknown;
+  responderRole: ResponderRole;
+  responseCredential: string;
+  action: SurveyLinkedActionId;
 };
 
 export async function enrichSurveyTallyVotes(
@@ -50,34 +50,41 @@ export async function enrichSurveyTallyVotes(
     return [];
   }
 
-  const txInfoMap = await fetchTxInfoByHashes(votes.map((vote) => vote.txHash));
+  const hashes = [...new Set(votes.map(vote => vote.txHash).filter(Boolean))];
+  const rows = await getTxInfoBatch(hashes, {
+    includeGovernance: true,
+    source: "proposal-survey-tally.tx-info",
+  });
+  const txInfoMap = new Map(rows.map(row => [row.tx_hash, row]));
+  const entries = new Map<string, VoteCoreEntry[]>();
+  for (const row of rows) {
+    const parsed = extractVoteEntriesFromKoiosTxInfo(row.voting_procedures);
+    if (parsed) entries.set(row.tx_hash, parsed);
+  }
 
-  const enrichedVotes = await Promise.all(
-    votes.map(async (vote) => {
-      const txInfo = txInfoMap.get(vote.txHash) ?? null;
-      const coreVoteEntries =
-        extractVoteEntriesFromKoiosTxInfo(txInfo?.voting_procedures) ??
-        (await extractVoteEntriesFromBlockfrostCbor(vote.txHash));
-      const linkedVoteEvidence = buildLinkedVoteEvidence(
-        coreVoteEntries,
-        linkedActionId,
-        vote.voterType,
-        vote.voterId
-      );
+  const missing = hashes.filter(hash => !entries.has(hash));
+  if (missing.length) {
+    const fallback = await getTxCborBatch(missing, { source: "proposal-survey-tally.tx-cbor" });
+    for (const row of fallback) {
+      const parsed = row.cbor && extractVoteEntriesFromCbor(row.cbor);
+      if (parsed && !entries.has(row.tx_hash)) entries.set(row.tx_hash, parsed);
+    }
+  }
 
-      return {
-        ...vote,
-        absoluteSlot: txInfo?.absolute_slot ?? vote.absoluteSlot ?? null,
-        txBlockIndex: txInfo?.tx_block_index ?? vote.txBlockIndex ?? null,
-        metadataPosition: vote.metadataPosition ?? 0,
-        responseCredential:
-          linkedVoteEvidence.responseCredential ?? vote.responseCredential ?? null,
-        linkedVoteEvidence,
-      };
-    })
-  );
-
-  return enrichedVotes;
+  return votes.map(vote => {
+    const txInfo = txInfoMap.get(vote.txHash);
+    const linkedVoteEvidence = buildLinkedVoteEvidence(
+      entries.get(vote.txHash) ?? null, linkedActionId, vote.voterType, vote.voterId
+    );
+    return {
+      ...vote,
+      absoluteSlot: txInfo?.absolute_slot ?? vote.absoluteSlot ?? null,
+      txBlockIndex: txInfo?.tx_block_index ?? vote.txBlockIndex ?? null,
+      metadataPosition: vote.metadataPosition ?? 0,
+      responseCredential: linkedVoteEvidence.responseCredential ?? vote.responseCredential ?? null,
+      linkedVoteEvidence,
+    };
+  });
 }
 
 export async function applyEndEpochWeights(
@@ -192,41 +199,39 @@ export function collectPendingFinalizationWarnings(
   return Array.from(warnings);
 }
 
-async function fetchTxInfoByHashes(
-  txHashes: string[]
-): Promise<Map<string, KoiosTxInfo>> {
-  const uniqueHashes = Array.from(new Set(txHashes.filter(Boolean)));
-  if (uniqueHashes.length === 0) {
-    return new Map();
-  }
-
-  const rows = await getTxInfoBatch(uniqueHashes, {
-    source: "proposal-survey-tally.tx-info",
-  });
-
-  return new Map((rows ?? []).map((row) => [row.tx_hash, row]));
-}
-
-async function extractVoteEntriesFromBlockfrostCbor(
-  txHash: string
-): Promise<VoteCoreEntry[] | null> {
+function extractVoteEntriesFromCbor(cborHex: string): VoteCoreEntry[] | null {
   try {
-    const blockfrost = getBlockfrostService();
-    const response = await blockfrost.get<{ cbor?: string }>(`/txs/${txHash}/cbor`);
-    const cborHex = response.data?.cbor;
-    if (!cborHex) {
-      return null;
+    const procedures = TxCBOR.deserialize(TxCBOR(cborHex)).body.votingProcedures;
+    if (!procedures?.length) return null;
+    const entries: VoteCoreEntry[] = [];
+    for (const { voter, votes } of procedures) {
+      const hash = Buffer.from(voter.credential.hash, "hex");
+      // CIP-129 credentials include a role and key/script header. Pool IDs do not.
+      const type = voter.__typename;
+      let responderRole: ResponderRole;
+      let responseCredential: string;
+      if (type === "dRepKeyHash" || type === "dRepScriptHash") {
+        responderRole = "DRep";
+        const header = type === "dRepKeyHash" ? 0x22 : 0x23;
+        responseCredential = bech32.encode("drep", bech32.toWords([header, ...hash]));
+      } else if (type === "ccHotKeyHash" || type === "ccHotScriptHash") {
+        responderRole = "CC";
+        const header = type === "ccHotKeyHash" ? 0x02 : 0x03;
+        responseCredential = bech32.encode("cc_hot", bech32.toWords([header, ...hash]));
+      } else if (type === "stakePoolKeyHash") {
+        responderRole = "SPO";
+        responseCredential = bech32.encode("pool", bech32.toWords(hash));
+      } else {
+        return null;
+      }
+      for (const { actionId } of votes) {
+        entries.push({
+          responderRole, responseCredential,
+          action: { txId: actionId.id, govActionIx: actionId.actionIndex },
+        });
+      }
     }
-
-    const coreTx = TxCBOR.deserialize(TxCBOR(cborHex)) as {
-      body?: {
-        votingProcedures?: unknown;
-      };
-    };
-
-    return extractVoteEntriesFromCoreVotingProcedures(
-      coreTx.body?.votingProcedures
-    );
+    return entries.length ? entries : null;
   } catch {
     return null;
   }
@@ -239,54 +244,22 @@ function extractVoteEntriesFromKoiosTxInfo(
     return null;
   }
 
-  const flattened: VoteCoreEntry[] = [];
+  const entries: VoteCoreEntry[] = [];
   for (const entry of rawVotingProcedures) {
-    if (!isObject(entry)) {
-      continue;
-    }
-
-    if ("voter" in entry && "govActionId" in entry) {
-      flattened.push(entry as VoteCoreEntry);
-      continue;
-    }
-
-    const nestedProcedures =
-      asArray((entry as Record<string, unknown>).procedures) ??
-      asArray((entry as Record<string, unknown>).votes) ??
-      asArray((entry as Record<string, unknown>).voting_procedures);
-    if (!nestedProcedures || !("voter" in entry)) {
-      continue;
-    }
-
-    for (const nested of nestedProcedures) {
-      if (!isObject(nested)) {
-        continue;
-      }
-
-      flattened.push({
-        voter: (entry as Record<string, unknown>).voter,
-        govActionId:
-          (nested as Record<string, unknown>).govActionId ??
-          (nested as Record<string, unknown>).gov_action_id,
-        votingProcedure:
-          (nested as Record<string, unknown>).votingProcedure ?? nested,
-      });
-    }
+    // Never silently drop an unparseable sibling: a multi-vote tx must not pass as one vote.
+    if (!isObject(entry)) return null;
+    const role = entry.voter_role === "ConstitutionalCommittee" ? "CC" : entry.voter_role;
+    if ((role !== "DRep" && role !== "CC" && role !== "SPO") ||
+        typeof entry.voter !== "string" || !entry.voter ||
+        typeof entry.proposal_tx_hash !== "string" || !entry.proposal_tx_hash ||
+        !Number.isSafeInteger(entry.proposal_index) || entry.proposal_index < 0) return null;
+    entries.push({
+      responderRole: role,
+      responseCredential: role === "DRep" ? normalizeDrepIdToCip129(entry.voter) : entry.voter,
+      action: { txId: entry.proposal_tx_hash, govActionIx: entry.proposal_index },
+    });
   }
-
-  return flattened.length > 0 ? flattened : null;
-}
-
-function extractVoteEntriesFromCoreVotingProcedures(
-  rawVotingProcedures: unknown
-): VoteCoreEntry[] | null {
-  if (!Array.isArray(rawVotingProcedures) || rawVotingProcedures.length === 0) {
-    return null;
-  }
-
-  return rawVotingProcedures
-    .filter(isObject)
-    .map((entry) => entry as VoteCoreEntry);
+  return entries;
 }
 
 function buildLinkedVoteEvidence(
@@ -296,6 +269,8 @@ function buildLinkedVoteEvidence(
   fallbackVoterId: string
 ): SurveyLinkedVoteEvidence {
   const fallbackRole = mapVoterTypeToResponderRole(fallbackVoterType);
+  const fallbackCredential = fallbackRole === "DRep"
+    ? normalizeDrepIdToCip129(fallbackVoterId) : fallbackVoterId;
   const errors: string[] = [];
 
   if (!voteEntries || voteEntries.length === 0) {
@@ -306,7 +281,7 @@ function buildLinkedVoteEvidence(
         "Linked vote transaction body could not be inspected for voting_procedures; cgov-api fell back to Koios vote_list identity for this response.",
       ],
       responderRole: fallbackRole,
-      responseCredential: fallbackVoterId,
+      responseCredential: fallbackCredential,
       linkedActionId: null,
     };
   }
@@ -317,30 +292,17 @@ function buildLinkedVoteEvidence(
     );
   }
 
-  const firstEntry = voteEntries[0];
-  const parsedVoter = parseVoteEntryVoter(firstEntry?.voter);
-  const parsedActionId = parseGovActionId(firstEntry?.govActionId);
-
-  if (!parsedVoter) {
-    errors.push("Could not derive responder role and credential from voting_procedures.");
-  }
-
-  if (!parsedActionId) {
-    errors.push("Could not derive the linked govActionId from voting_procedures.");
-  } else if (
-    parsedActionId.txId !== linkedActionId.txId ||
-    parsedActionId.govActionIx !== linkedActionId.govActionIx
+  const { action, responderRole, responseCredential } = voteEntries[0];
+  if (
+    action.txId !== linkedActionId.txId ||
+    action.govActionIx !== linkedActionId.govActionIx
   ) {
     errors.push(
       "Linked survey response voting_procedures govActionId does not match the referenced governance action."
     );
   }
 
-  if (
-    parsedVoter &&
-    (parsedVoter.responderRole !== fallbackRole ||
-      parsedVoter.responseCredential !== fallbackVoterId)
-  ) {
+  if (responderRole !== fallbackRole || responseCredential !== fallbackCredential) {
     errors.push(
       "Koios vote_list identity does not match the transaction voting_procedures voter."
     );
@@ -349,9 +311,9 @@ function buildLinkedVoteEvidence(
   return {
     valid: errors.length === 0,
     errors,
-    responderRole: parsedVoter?.responderRole ?? fallbackRole,
-    responseCredential: parsedVoter?.responseCredential ?? fallbackVoterId,
-    linkedActionId: parsedActionId,
+    responderRole,
+    responseCredential,
+    linkedActionId: action,
   };
 }
 
@@ -541,95 +503,6 @@ async function loadSpoWeights(
   return result;
 }
 
-function parseVoteEntryVoter(
-  voter: unknown
-): { responderRole: ResponderRole; responseCredential: string } | null {
-  if (!isObject(voter)) {
-    return null;
-  }
-
-  if (voter.type === "DRep" && typeof voter.drepId === "string") {
-    try {
-      return {
-        responderRole: "DRep",
-        responseCredential: DRepID.toCip105DRepID(voter.drepId as any),
-      };
-    } catch {
-      return {
-        responderRole: "DRep",
-        responseCredential: voter.drepId,
-      };
-    }
-  }
-
-  if (voter.type === "StakingPool" && typeof voter.keyHash === "string") {
-    try {
-      return {
-        responderRole: "SPO",
-        responseCredential: PoolId.fromKeyHash(voter.keyHash as any),
-      };
-    } catch {
-      return {
-        responderRole: "SPO",
-        responseCredential: voter.keyHash,
-      };
-    }
-  }
-
-  if (voter.type === "ConstitutionalCommittee" && isObject(voter.hotCred)) {
-    const hash =
-      typeof voter.hotCred.hash === "string"
-        ? voter.hotCred.hash
-        : typeof voter.hotCred.keyHash === "string"
-        ? voter.hotCred.keyHash
-        : null;
-    if (!hash) {
-      return null;
-    }
-
-    return {
-      responderRole: "CC",
-      responseCredential: hash,
-    };
-  }
-
-  return null;
-}
-
-function parseGovActionId(value: unknown): SurveyLinkedActionId | null {
-  if (!isObject(value)) {
-    return null;
-  }
-
-  const txId =
-    typeof value.txHash === "string"
-      ? value.txHash
-      : typeof value.transactionId === "string"
-      ? value.transactionId
-      : typeof value.id === "string"
-      ? value.id
-      : null;
-  const govActionIx =
-    typeof value.txIndex === "number"
-      ? value.txIndex
-      : typeof value.govActionIx === "number"
-      ? value.govActionIx
-      : typeof value.govActionIndex === "number"
-      ? value.govActionIndex
-      : typeof value.actionIndex === "number"
-      ? value.actionIndex
-      : null;
-
-  if (!txId || govActionIx === null) {
-    return null;
-  }
-
-  return {
-    txId,
-    govActionIx,
-  };
-}
-
 function mapVoterTypeToResponderRole(voterType: VoterType): ResponderRole {
   if (voterType === "DREP") {
     return "DRep";
@@ -638,10 +511,6 @@ function mapVoterTypeToResponderRole(voterType: VoterType): ResponderRole {
     return "SPO";
   }
   return "CC";
-}
-
-function asArray(value: unknown): unknown[] | null {
-  return Array.isArray(value) ? value : null;
 }
 
 function isObject(value: unknown): value is Record<string, any> {

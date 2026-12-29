@@ -271,6 +271,7 @@ const KOIOS_ENDPOINT_LIMITS = new Map<string, number>([
     getBoundedIntEnv("KOIOS_MAX_CONCURRENT_ACCOUNT_INFO", 2, 1, 10),
   ],
   ["/tx_info", getBoundedIntEnv("KOIOS_MAX_CONCURRENT_TX_INFO", 1, 1, 10)],
+  ["/tx_cbor", getBoundedIntEnv("KOIOS_MAX_CONCURRENT_TX_CBOR", 1, 1, 10)],
 ]);
 
 const endpointLimiters = new Map<string, ConcurrencyLimiter>();
@@ -926,7 +927,7 @@ async function withKoiosConcurrencyLimit<T>(
 
 let koiosInstance: AxiosInstance | null = null;
 
-function getKoiosMaxBodyBytes(): number {
+export function getKoiosMaxBodyBytes(): number {
   const hasApiKey = Boolean(process.env.KOIOS_API_KEY);
   const defaultMax = hasApiKey
     ? KOIOS_REGISTERED_MAX_BODY_BYTES

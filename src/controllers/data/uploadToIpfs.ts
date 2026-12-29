@@ -1,18 +1,18 @@
 import { Request, Response } from "express";
-import { formatAxiosLikeError } from "../../utils/format-http-client-error";
+import { requireCid } from "../../utils/ipfs";
 
 /**
  * POST /data/ipfs/upload
  *
  * Accepts a JSON object in the request body and uploads it to IPFS
- * via Blockfrost's IPFS API. Returns the CID and a public gateway URL.
+ * via Pinata's public network. Returns the CID and a public gateway URL.
  *
  * Request body: { json: object }
  * Response: { success: true, cid: string, url: string }
  */
 export const postUploadToIpfs = async (req: Request, res: Response) => {
   try {
-    const { json } = req.body;
+    const json = req.body?.json;
 
     if (!json || typeof json !== "object") {
       return res.status(400).json({
@@ -20,55 +20,34 @@ export const postUploadToIpfs = async (req: Request, res: Response) => {
       });
     }
 
-    const projectId = process.env.IPFS_BLOCKFROST_API_KEY;
+    const jwt = process.env.PINATA_JWT?.trim();
 
-    if (!projectId) {
+    if (!jwt) {
       return res.status(500).json({
         error: "IPFS upload not configured",
       });
     }
 
-    const blob = new Blob([JSON.stringify(json)], {
+    // Mesh hashDrepAnchor hashes this exact UTF-8 representation, without a trailing LF.
+    const blob = new Blob([JSON.stringify(json, null, 2)], {
       type: "application/json",
     });
     const formData = new FormData();
+    formData.append("network", "public");
     formData.append("file", blob, "metadata.jsonld");
 
-    // Upload to Blockfrost IPFS
-    const addResponse = await fetch(
-      "https://ipfs.blockfrost.io/api/v0/ipfs/add",
-      {
-        method: "POST",
-        headers: { project_id: projectId },
-        body: formData,
-      }
-    );
-
-    if (!addResponse.ok) {
-      const errorBody = await addResponse.text();
-      throw new Error(
-        `Blockfrost IPFS add failed (${addResponse.status}): ${errorBody}`
-      );
+    const response = await fetch("https://uploads.pinata.cloud/v3/files", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${jwt}` },
+      body: formData,
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`Pinata upload failed (${response.status})`);
     }
-
-    const addData = (await addResponse.json()) as { ipfs_hash: string };
-    const cid = addData.ipfs_hash;
-
-    // Pin the uploaded content so it's not garbage collected
-    const pinResponse = await fetch(
-      `https://ipfs.blockfrost.io/api/v0/ipfs/pin/add/${cid}`,
-      {
-        method: "POST",
-        headers: { project_id: projectId },
-      }
-    );
-
-    if (!pinResponse.ok) {
-      const errorBody = await pinResponse.text();
-      throw new Error(
-        `Blockfrost IPFS pin failed (${pinResponse.status}): ${errorBody}`
-      );
-    }
+    const result = await response.json() as { data?: { cid?: string } };
+    const cid = requireCid(result.data?.cid);
 
     console.log(`[IPFS Upload] ✓ Uploaded and pinned to IPFS: ${cid}`);
 
@@ -78,14 +57,10 @@ export const postUploadToIpfs = async (req: Request, res: Response) => {
       url: `https://ipfs.io/ipfs/${cid}`,
     });
   } catch (error) {
-    console.error("[IPFS Upload] Error:", formatAxiosLikeError(error));
-
-    const errorMessage =
-      error instanceof Error ? error.message : "Unknown error";
-
+    console.error("[IPFS Upload] Error:", error instanceof Error ? error.message : "Unknown error");
     res.status(500).json({
       error: "Failed to upload to IPFS",
-      message: errorMessage,
+      message: "Could not confirm public IPFS upload",
     });
   }
 };

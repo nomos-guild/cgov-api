@@ -32,6 +32,11 @@ This project is built and maintained as a **public good** for the Cardano commun
 
 ## For Developers
 
+### Governance and rationale providers
+
+Governance requests use `KOIOS_BASE_URL` and `KOIOS_API_KEY`. Configure
+`PINATA_JWT` locally and as a GitHub Actions secret for public IPFS uploads.
+
 ### AI assistant connection
 
 Chat and history use `SIDANCLAW_API_URL`, `SIDANCLAW_API_KEY`, and

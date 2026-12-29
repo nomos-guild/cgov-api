@@ -8,7 +8,7 @@ const options = {
     info: {
       title: 'Cardano Governance API',
       version: '1.0.0',
-      description: 'API for fetching Cardano governance proposals from Blockfrost',
+      description: 'Cardano governance data from Koios and public IPFS rationale uploads via Pinata.',
       contact: {
         name: 'API Support',
       },
