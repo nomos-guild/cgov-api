@@ -140,17 +140,3 @@ export async function getKoiosCurrentEpoch(): Promise<number> {
 }
 
 export const getCurrentEpoch = getKoiosCurrentEpoch;
-
-// ============================================================
-// Checkpoint Types
-// ============================================================
-
-/**
- * Phase 3 checkpoint structure stored as JSON in backfillCursor
- */
-export interface Phase3Checkpoint {
-  epoch: number;
-  createsComplete: boolean;
-  updateChunkIndex: number;
-  changesChunkIndex: number;
-}

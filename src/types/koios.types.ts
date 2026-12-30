@@ -278,6 +278,7 @@ export interface KoiosAccountListEntry {
  */
 export interface KoiosAccountInfo {
   stake_address: string;
+  status?: string | null;
   /** Current vote delegation target (CIP-129 bech32) or null if not delegating to a DRep. */
   delegated_drep?: string | null;
   /** Total controlled stake in lovelace (string), when exposed by Koios. */
