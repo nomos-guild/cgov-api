@@ -1,5 +1,6 @@
 import axios from "axios";
 import type { KoiosSpo } from "../types/koios.types";
+import { fetchIpfsMetadata, ipfsPath, type MetadataKind } from "./ipfsMetadata.service";
 
 export function normaliseToHttpUrl(rawUrl: string): string {
   if (!rawUrl) return rawUrl;
@@ -12,25 +13,21 @@ export function normaliseToHttpUrl(rawUrl: string): string {
   return `https://${trimmed}`;
 }
 
-export function normaliseMetadataUrl(rawUrl: string): string {
-  if (!rawUrl) {
-    return rawUrl;
-  }
-
-  const trimmed = rawUrl.trim();
-  if (trimmed.startsWith("ipfs://")) {
-    const ipfsHash = trimmed.replace("ipfs://", "");
-    return `https://ipfs.io/ipfs/${ipfsHash}`;
-  }
-
-  return normaliseToHttpUrl(trimmed);
-}
-
 export async function fetchJsonWithBrowserLikeClient(
   url: string,
+  kind: MetadataKind = "pool",
+  hash?: string | null,
   redirectDepth = 0
 ): Promise<any | null> {
-  const targetUrl = normaliseMetadataUrl(url);
+  // IPFS is data only. Never execute a gateway's HTML or retry it via Chrome.
+  let path: string | null;
+  try {
+    path = ipfsPath(url);
+  } catch {
+    return null;
+  }
+  if (path) return fetchIpfsMetadata(path, kind, hash);
+  const targetUrl = normaliseToHttpUrl(url);
 
   if (redirectDepth > 5) {
     console.warn(
@@ -132,6 +129,8 @@ export async function fetchJsonWithBrowserLikeClient(
             const nextUrl = new URL(locationHeader, response.url()).toString();
             return await fetchJsonWithBrowserLikeClient(
               nextUrl,
+              kind,
+              hash,
               redirectDepth + 1
             );
           } catch {
@@ -235,7 +234,7 @@ export async function fetchPoolMetadata(
   let extendedUrl: string | null = null;
 
   if (koiosSpo.meta_url) {
-    const metaUrlFetch = normaliseMetadataUrl(koiosSpo.meta_url);
+    const metaUrlFetch = koiosSpo.meta_url;
 
     try {
       const metaFromBrowser = await fetchJsonWithBrowserLikeClient(metaUrlFetch);

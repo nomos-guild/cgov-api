@@ -49,7 +49,18 @@ jobs:
           docker push "${{ env.ARTIFACT_REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.SERVICE_NAME }}:latest"
 
       - name: Deploy to Cloud Run
+        env:
+          IPFS_PRIMARY_GATEWAY: ${{ vars.IPFS_PRIMARY_GATEWAY }}
+          FILEBASE_GATEWAY_TOKEN: ${{ secrets.FILEBASE_GATEWAY_TOKEN }}
+          IPFS_FALLBACK_GATEWAY: ${{ vars.IPFS_FALLBACK_GATEWAY }}
+          PINATA_GATEWAY_KEY: ${{ secrets.PINATA_GATEWAY_KEY }}
+          PINATA_JWT: ${{ secrets.PINATA_JWT }}
         run: |
+          : "${PINATA_JWT:?Missing Pinata upload credential}"
+          if [[ -z "$IPFS_PRIMARY_GATEWAY" && -z "$IPFS_FALLBACK_GATEWAY" ]]; then
+            echo "::error::Configure at least one IPFS gateway before deploying"
+            exit 1
+          fi
           gcloud run deploy ${{ env.SERVICE_NAME }} \
             --image="${{ env.ARTIFACT_REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.SERVICE_NAME }}:${{ github.sha }}" \
             --region=${{ env.REGION }} \
@@ -71,7 +82,11 @@ jobs:
             --set-env-vars="KOIOS_API_KEY=${{ secrets.KOIOS_API_KEY }}" \
             --set-env-vars="SERVER_API_KEY=${{ secrets.SERVER_API_KEY }}" \
             --set-env-vars="GH_API_TOKEN=${{ secrets.GH_API_TOKEN }}" \
-            --set-env-vars="IPFS_BLOCKFROST_API_KEY=${{ secrets.IPFS_BLOCKFROST_API_KEY }}" \
+            --set-env-vars="IPFS_PRIMARY_GATEWAY=$IPFS_PRIMARY_GATEWAY" \
+            --set-env-vars="FILEBASE_GATEWAY_TOKEN=$FILEBASE_GATEWAY_TOKEN" \
+            --set-env-vars="IPFS_FALLBACK_GATEWAY=$IPFS_FALLBACK_GATEWAY" \
+            --set-env-vars="PINATA_GATEWAY_KEY=$PINATA_GATEWAY_KEY" \
+            --set-env-vars="PINATA_JWT=$PINATA_JWT" \
             --set-env-vars="SIDANCLAW_API_URL=${{ vars.SIDANCLAW_API_URL || 'https://api.sidan.ai' }}" \
             --set-env-vars="SIDANCLAW_API_KEY=${{ secrets.SIDANCLAW_API_KEY }}" \
             --set-env-vars="SIDANCLAW_ASSISTANT_ID=${{ secrets.SIDANCLAW_ASSISTANT_ID }}"

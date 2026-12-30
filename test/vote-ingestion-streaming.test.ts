@@ -53,6 +53,7 @@ import {
   ingestVotesForProposal,
 } from "../src/services/ingestion/vote.service";
 import { prisma, withDbRead, withDbWrite } from "../src/services/prisma";
+import { fetchJsonWithBrowserLikeClient } from "../src/services/remoteMetadata.service";
 
 function createDbMock() {
   return {
@@ -70,6 +71,7 @@ function createDbMock() {
       update: jest.fn().mockResolvedValue({}),
     },
     onchainVote: {
+      findMany: jest.fn().mockResolvedValue([]),
       upsert: jest.fn().mockResolvedValue({}),
     },
     syncStatus: {
@@ -101,6 +103,39 @@ describe("vote ingestion streaming/preload behavior", () => {
     (prisma as any).syncStatus.upsert.mockResolvedValue({});
     (withDbRead as jest.Mock).mockClear();
     (withDbWrite as jest.Mock).mockClear();
+  });
+
+  it("reuses only the matching stored rationale and preserves it on a gateway failure", async () => {
+    const db = createDbMock();
+    const read = fetchJsonWithBrowserLikeClient as jest.Mock;
+    read.mockReset().mockResolvedValue("<html>Just a moment...</html>");
+    const anchorUrl = "ipfs://example";
+    const rationale = JSON.stringify({ body: { comment: "Good" } });
+    db.onchainVote.findMany.mockResolvedValue([
+      { id: "tx1:proposal1:DREP:drep1", anchorUrl, anchorHash: "one", rationale },
+      { id: "tx2:proposal1:DREP:drep1", anchorUrl, anchorHash: "old", rationale },
+    ]);
+    const vote = { proposal_id: "proposal1", voter_role: "DRep", voter_id: "drep1",
+      vote: "Yes", meta_url: anchorUrl } as const;
+    const result = await ingestVotesForProposal("proposal1", db, undefined, {
+      prefetchedVotes: [
+        { ...vote, vote_tx_hash: "tx1", meta_hash: "one" },
+        { ...vote, vote_tx_hash: "tx2", meta_hash: "two" },
+        { ...vote, vote_tx_hash: "tx3", meta_json: { body: { comment: "Inline" } } },
+      ], useCache: false,
+    });
+    expect(result.success).toBe(true);
+    expect(db.onchainVote.findMany).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(anchorUrl, "vote", "two");
+    expect(db.onchainVote.upsert).toHaveBeenCalledTimes(3);
+    for (const [{ update }] of db.onchainVote.upsert.mock.calls) {
+      if (update.txHash === "tx3") expect(update.rationale).toContain("Inline");
+      else {
+        expect(update.rationale).toBeUndefined();
+        expect(update.anchorHash).toBeUndefined();
+      }
+    }
   });
 
   it("uses preloaded voters for prefetched vote windows", async () => {

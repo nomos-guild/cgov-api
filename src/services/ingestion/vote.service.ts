@@ -9,6 +9,7 @@ import { getKoiosPressureState } from "../koios";
 import { listVotes } from "../governanceProvider";
 import { fetchJsonWithBrowserLikeClient } from "../remoteMetadata.service";
 import { fetchTxMetadataByHash } from "../txMetadata.service";
+import { isMetadata } from "../ipfsMetadata.service";
 import {
   ensureVoterExists,
   preloadVotersForVotes,
@@ -26,8 +27,8 @@ import {
 import type { IngestionDbClient } from "./dbSession";
 import { withIngestionDbRead, withIngestionDbWrite } from "./dbSession";
 
-// Cache for vote metadata JSON keyed by anchor URL to avoid duplicate fetches
-const voteMetadataCache = new Map<string, string | null>();
+// An anchor URL alone is insufficient when the expected hash differs.
+const voteMetadataCache = new Map<string, string>();
 const voteTxMetadataCache = new Map<string, Record<string, unknown> | Array<Record<string, unknown>> | null>();
 
 export interface VoteIngestionRunCache {
@@ -42,77 +43,49 @@ export function createVoteIngestionRunCache(): VoteIngestionRunCache {
   };
 }
 
-/**
- * Fetches and serialises vote metadata JSON for a Koios vote.
- *
- * Preference order:
- * 1. Use meta_json from Koios response when available (no extra HTTP).
- * 2. Otherwise, fetch from meta_url / anchor_url, with IPFS gateway support.
- *
- * Returns the JSON as a string suitable for storing in Prisma String column,
- * or null if nothing could be fetched.
- */
-async function getVoteRationaleJson(koiosVote: KoiosVote): Promise<string | null> {
-  // 1) Prefer inline meta_json from Koios if present
-  if (koiosVote.meta_json) {
-    try {
-      return JSON.stringify(koiosVote.meta_json);
-    } catch (error: any) {
-      console.warn(
-        `[Vote Metadata] Failed to serialise meta_json for vote ${koiosVote.vote_tx_hash}:`,
-        error?.message ?? error
-      );
-      // Fall through to URL-based fetch as a fallback
-    }
-  }
-
-  // 2) Fallback to fetching from meta_url / anchor_url
-  const rawUrl = koiosVote.meta_url;
-  if (!rawUrl) {
-    return null;
-  }
-
-  // Return from cache if we've already attempted this URL
-  const cached = voteMetadataCache.get(rawUrl);
-  if (cached !== undefined) {
-    return cached;
-  }
-
-  let fetchUrl = rawUrl;
-
-  // Handle ipfs:// URLs by routing through a public HTTP gateway
-  if (fetchUrl.startsWith("ipfs://")) {
-    const ipfsHash = fetchUrl.replace("ipfs://", "");
-    fetchUrl = `https://ipfs.io/ipfs/${ipfsHash}`;
-    console.log(`[Vote Metadata] Converting IPFS URL to gateway: ${fetchUrl}`);
-  }
-
+async function getVoteRationaleJson(vote: KoiosVote): Promise<string | undefined> {
+  if (isMetadata(vote.meta_json, "vote")) return JSON.stringify(vote.meta_json);
+  if (!vote.meta_url) return undefined;
+  const key = JSON.stringify([vote.meta_url, vote.meta_hash]);
+  const cached = voteMetadataCache.get(key);
+  if (cached) return cached;
   try {
-    // Use the shared browser-like JSON fetcher which:
-    // 1) Attempts a normal Axios HTTP GET first
-    // 2) Falls back to Puppeteer for providers that block plain HTTP clients
-    const meta = await fetchJsonWithBrowserLikeClient(fetchUrl);
-
-    if (!meta) {
-      voteMetadataCache.set(rawUrl, null);
-      return null;
+    const meta = await fetchJsonWithBrowserLikeClient(vote.meta_url, "vote", vote.meta_hash);
+    if (isMetadata(meta, "vote")) {
+      const json = JSON.stringify(meta);
+      voteMetadataCache.set(key, json);
+      return json;
     }
-
-    const jsonString = JSON.stringify(meta);
-    voteMetadataCache.set(rawUrl, jsonString);
-    return jsonString;
-  } catch (error: any) {
-    const message =
-      error?.message ??
-      (typeof error?.toString === "function" ? error.toString() : String(error));
-
-    console.warn(
-      `[Vote Metadata] Failed to fetch vote metadata (with Puppeteer fallback) from ${rawUrl}`,
-      message
-    );
-    voteMetadataCache.set(rawUrl, null);
-    return null;
+  } catch {
+    console.warn("[Metadata] Vote metadata unavailable", vote.vote_tx_hash);
   }
+  return undefined;
+}
+
+type StoredAnchor = { anchorUrl: string | null; anchorHash: string | null };
+
+// One batched read per window, only for votes that would otherwise need HTTP.
+async function loadStoredAnchors(db: IngestionDbClient, proposalId: string, votes: KoiosVote[]) {
+  const anchors = new Map<string, StoredAnchor>();
+  const hashes = votes.filter(v => v.meta_url && !isMetadata(v.meta_json, "vote"))
+    .map(v => v.vote_tx_hash);
+  if (!hashes.length) return anchors;
+  const rows = await withIngestionDbRead(db, "vote.ingest.anchors." + proposalId, () =>
+    db.onchainVote.findMany({
+      where: { proposalId, txHash: { in: [...new Set(hashes)] }, rationale: { not: null } },
+      select: { id: true, anchorUrl: true, anchorHash: true, rationale: true },
+    })
+  );
+  for (const row of rows) {
+    try {
+      if (row.rationale && isMetadata(JSON.parse(row.rationale), "vote")) {
+        anchors.set(row.id, { anchorUrl: row.anchorUrl, anchorHash: row.anchorHash });
+      }
+    } catch {
+      // Invalid legacy JSON is eligible for repair.
+    }
+  }
+  return anchors;
 }
 
 /**
@@ -156,6 +129,14 @@ export interface VoteIngestionOptions {
   fetchSurveyMetadata?: boolean;
   prefetchedVotes?: KoiosVote[];
 }
+
+// Koios responses are external JSON. A TypeScript union does not validate them.
+const voteChoices = new Map<string, VoteType>([
+  ["Yes", VoteType.YES], ["No", VoteType.NO], ["Abstain", VoteType.ABSTAIN],
+]);
+const voterRoles = new Map<string, VoterType>([
+  ["DRep", VoterType.DREP], ["SPO", VoterType.SPO], ["ConstitutionalCommittee", VoterType.CC],
+]);
 
 function getBoundedIntEnvLocal(
   envKey: string,
@@ -395,9 +376,19 @@ export async function ingestVotesForProposal(
     let totalVoteRequests = 0;
     let pagesProcessed = 0;
     let totalVotesFetched = 0;
+    let rejected = 0;
+    const validVote = (vote: KoiosVote) => {
+      if (vote && voteChoices.has(vote.vote) && voterRoles.has(vote.voter_role) &&
+          typeof vote.vote_tx_hash === "string" && vote.vote_tx_hash.trim() &&
+          typeof vote.voter_id === "string" && vote.voter_id.trim() &&
+          (vote.proposal_id === undefined || vote.proposal_id === proposalId)) return true;
+      rejected++;
+      return false;
+    };
 
     const processVoteWindow = async (voteWindow: KoiosVote[]) => {
       if (voteWindow.length === 0) return;
+      const storedAnchors = await loadStoredAnchors(db, proposalId, voteWindow);
       const preloadedVoters = await preloadVotersForVotes(
         extractVoterRefs(voteWindow),
         db
@@ -420,6 +411,7 @@ export async function ingestVotesForProposal(
               db,
               stats,
               shouldFetchSurveyMetadata,
+              storedAnchors,
               preloadedVoters
             )
           )
@@ -433,7 +425,7 @@ export async function ingestVotesForProposal(
       );
       pagesProcessed = prefetchedVotes.length > 0 ? 1 : 0;
       totalVotesFetched = prefetchedVotes.length;
-      await processVoteWindow(prefetchedVotes);
+      await processVoteWindow(prefetchedVotes.filter(validVote));
     } else {
       if (useCache && !runCache) {
         console.warn(
@@ -467,7 +459,7 @@ export async function ingestVotesForProposal(
         if (!voteWindow || voteWindow.length === 0) break;
 
         const filteredWindow = voteWindow.filter((vote) =>
-          isVoteAfterCursor(vote, cursor)
+          validVote(vote) && isVoteAfterCursor(vote, cursor)
         );
         const unseenVotes = filteredWindow.filter((vote) => {
           const identity = getKoiosVoteIdentity(proposalId, vote);
@@ -546,6 +538,7 @@ export async function ingestVotesForProposal(
         if (!voteWindow || voteWindow.length === 0) break;
 
         const unseenVotes = voteWindow.filter((vote) => {
+          if (!validVote(vote)) return false;
           const identity = getKoiosVoteIdentity(proposalId, vote);
           if (processedVoteIds.has(identity)) return false;
           processedVoteIds.add(identity);
@@ -589,7 +582,12 @@ export async function ingestVotesForProposal(
       if (totalVotesFetched === 0) {
         console.log(`[Vote Ingestion] No votes found for proposal ${proposalId}`);
       }
-      await markVoteCheckpointComplete(db, proposalId, stats.votesProcessed);
+      await markVoteCheckpointComplete(db, proposalId, stats.votesProcessed, rejected);
+    }
+    if (rejected) {
+      const error = "Rejected invalid Koios vote rows: " + rejected;
+      console.warn("[Vote Ingestion] action=invalid-vote-rejected", proposalId, error);
+      return completeResult({ success: false, stats, error });
     }
 
     console.log(
@@ -661,14 +659,7 @@ function isVoteAfterCursor(vote: KoiosVote, cursor: VoteCursor | null): boolean 
 }
 
 function getKoiosVoteIdentity(proposalId: string, vote: KoiosVote): string {
-  const voterType =
-    vote.voter_role === "DRep"
-      ? VoterType.DREP
-      : vote.voter_role === "SPO"
-      ? VoterType.SPO
-      : VoterType.CC;
-  const voterKey = vote.voter_id ?? "unknown";
-  return `${vote.vote_tx_hash}:${proposalId}:${voterType}:${voterKey}`;
+  return `${vote.vote_tx_hash}:${proposalId}:${voterRoles.get(vote.voter_role)}:${vote.voter_id}`;
 }
 
 async function loadVoteCheckpoint(
@@ -754,9 +745,15 @@ async function saveVoteCheckpoint(
 async function markVoteCheckpointComplete(
   db: IngestionDbClient,
   proposalId: string,
-  processedVotes: number
+  processedVotes: number,
+  rejected: number
 ): Promise<void> {
   const jobName = getVoteIngestionJobName(proposalId);
+  // Clear the cursor even on a partial pass so rejected rows can be retried.
+  const outcome = {
+    lastResult: rejected ? "partial" : "success",
+    errorMessage: rejected ? "Rejected invalid Koios vote rows: " + rejected : null,
+  };
   await withIngestionDbWrite(
     db,
     `vote-checkpoint.complete.${proposalId}`,
@@ -768,17 +765,15 @@ async function markVoteCheckpointComplete(
           displayName: `Vote Ingestion Window ${proposalId}`,
           isRunning: false,
           completedAt: new Date(),
-          lastResult: "success",
+          ...outcome,
           itemsProcessed: processedVotes,
-          errorMessage: null,
           backfillCursor: null,
         },
         update: {
           isRunning: false,
           completedAt: new Date(),
-          lastResult: "success",
+          ...outcome,
           itemsProcessed: processedVotes,
-          errorMessage: null,
           backfillCursor: null,
         },
       })
@@ -823,6 +818,7 @@ async function ingestSingleVote(
   db: IngestionDbClient,
   stats: VoteIngestionStats,
   shouldFetchSurveyMetadata: boolean,
+  storedAnchors: Map<string, StoredAnchor>,
   preloadedVoters?: Map<string, EnsureVoterResult>
 ): Promise<void> {
   stats.votesProcessed++;
@@ -864,21 +860,9 @@ async function ingestSingleVote(
     }
   }
 
-  // 2. Map Koios voter role to Prisma VoterType enum
-  const voterType =
-    koiosVote.voter_role === "DRep"
-      ? VoterType.DREP
-      : koiosVote.voter_role === "SPO"
-      ? VoterType.SPO
-      : VoterType.CC;
-
-  // 3. Map Koios vote to Prisma VoteType enum
-  const voteType =
-    koiosVote.vote === "Yes"
-      ? VoteType.YES
-      : koiosVote.vote === "No"
-      ? VoteType.NO
-      : VoteType.ABSTAIN;
+  // Validated before deduplication, voter preload and writes.
+  const voterType = voterRoles.get(koiosVote.voter_role)!;
+  const voteType = voteChoices.get(koiosVote.vote)!;
 
   // 4. Prepare foreign key IDs based on voter type
   const drepId = voterType === VoterType.DREP ? voterResult.voterId : null;
@@ -892,8 +876,13 @@ async function ingestSingleVote(
     votingPower = voter?.votingPower ?? null;
   }
 
-  // 6. Fetch vote rationale/metadata JSON (stored as string in DB)
-  const rationaleJson = await getVoteRationaleJson(koiosVote);
+  // 6. Only reuse a stored rationale for this exact vote and anchor.
+  const voterKey = drepId ?? spoId ?? ccId ?? "unknown";
+  const onchainVoteId = `${koiosVote.vote_tx_hash}:${proposalId}:${voterType}:${voterKey}`;
+  const stored = storedAnchors.get(onchainVoteId);
+  const unchanged = stored && stored.anchorUrl === koiosVote.meta_url &&
+    stored.anchorHash === (koiosVote.meta_hash ?? null);
+  const rationaleJson = unchanged ? undefined : await getVoteRationaleJson(koiosVote);
   let txMetadata:
     | Record<string, unknown>
     | Array<Record<string, unknown>>
@@ -935,10 +924,7 @@ async function ingestSingleVote(
     ? JSON.stringify(surveyResponse)
     : undefined;
 
-  // 7. Upsert vote by deterministic ID to avoid an extra read round-trip.
-  // This keeps idempotency while handling metadata refreshes for the same tx.
-  const voterKey = drepId ?? spoId ?? ccId ?? "unknown";
-  const onchainVoteId = `${koiosVote.vote_tx_hash}:${proposalId}:${voterType}:${voterKey}`;
+  // 7. Upsert vote by deterministic ID.
   const voteData = {
     txHash: koiosVote.vote_tx_hash,
     proposalId: proposalId,
@@ -946,9 +932,9 @@ async function ingestSingleVote(
     voterType: voterType,
     votingPower: votingPower,
     responseEpoch: koiosVote.epoch_no ?? undefined,
-    anchorUrl: koiosVote.meta_url,
-    anchorHash: koiosVote.meta_hash,
-    rationale: rationaleJson ?? undefined,
+    anchorUrl: koiosVote.meta_url ?? undefined,
+    anchorHash: koiosVote.meta_hash ?? undefined,
+    rationale: rationaleJson,
     surveyResponse: surveyResponseJson,
     surveyResponseSurveyTxId: surveyResponse?.surveyTxId,
     surveyResponseResponderRole: surveyResponse?.responderRole,
@@ -969,8 +955,8 @@ async function ingestSingleVote(
       },
       update: {
         ...voteData,
-        // Preserve frontloaded rationale if cron fetch returned null
-        ...(voteData.rationale == null ? { rationale: undefined } : {}),
+        // Never associate a previous rationale with a different failed anchor.
+        ...(stored && !rationaleJson && { anchorUrl: undefined, anchorHash: undefined }),
       },
     })
   );
@@ -1091,9 +1077,9 @@ export async function frontloadVote(input: FrontloadVoteInput) {
         // Only update metadata fields — do not overwrite chain-authoritative
         // fields (votingPower, responseEpoch, votedAt) that the cron may have set
         vote: frontloadData.vote,
-        anchorUrl: frontloadData.anchorUrl,
-        anchorHash: frontloadData.anchorHash,
-        rationale: frontloadData.rationale,
+        anchorUrl: frontloadData.anchorUrl ?? undefined,
+        anchorHash: frontloadData.anchorHash ?? undefined,
+        rationale: frontloadData.rationale || undefined,
         ...(frontloadData.surveyResponse !== undefined
           ? { surveyResponse: frontloadData.surveyResponse }
           : {}),
