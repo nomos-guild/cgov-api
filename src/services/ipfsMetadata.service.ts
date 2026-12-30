@@ -6,6 +6,7 @@ import { getBoundedIntEnv } from "./koios/shared";
 
 export type MetadataKind = "proposal" | "vote" | "pool";
 type JsonObject = Record<string, unknown>;
+export type MetadataDocument = { data: JsonObject; json: string; verified: boolean };
 
 function isObject(value: unknown): value is JsonObject {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -26,13 +27,43 @@ export function isMetadata(value: unknown, kind: MetadataKind): boolean {
   if (kind === "proposal" && isSurveyAnchor(value)) return true;
   if (kind === "vote" && (nonblank(value.comment) || nonblank(value.rationale))) return true;
   const body = value.body;
-  if (!isObject(body)) return false;
-  if (kind === "vote") return Object.values(body).some(v =>
+  if (!isObject(body) || body.error || body.errors) return false;
+  if (kind === "vote") return [body.comment, body.rationale, body.summary, body.conclusion,
+    body.constitutionality, body.precedent, body.counterargument].some(v =>
     nonblank(v) || (isObject(v) && nonblank(v["@value"])) ||
     (Array.isArray(v) && v.some(nonblank))
   );
   return (nonblank(body.title) && body.title.trim() !== "Untitled Proposal") ||
     nonblank(body.abstract) || nonblank(body.rationale);
+}
+
+function matchesAnchor(json: string, hash?: string | null): boolean {
+  return typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash) &&
+    blake2bHex(Buffer.from(json, "utf8"), undefined, 32) === hash.toLowerCase();
+}
+
+// Exact matches prove the content. A mismatch after parsing proves nothing
+// because Koios or older database rows may have reformatted the JSON.
+export function metadataDocument(
+  data: unknown, kind: MetadataKind, hash?: string | null, original?: string
+): MetadataDocument | null {
+  if (!isObject(data) || !isMetadata(data, kind)) return null;
+  try {
+    const json = original ?? JSON.stringify(data);
+    return { data, json, verified: matchesAnchor(json, hash) };
+  } catch {
+    return null;
+  }
+}
+
+// Verify the exact response, including whitespace. Never trust a "verified"
+// flag from the payload or reconstruct the bytes of a downloaded document.
+export function parseMetadataBytes(
+  bytes: Buffer, kind: MetadataKind, hash?: string | null
+): MetadataDocument | null {
+  const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const doc = metadataDocument(JSON.parse(json), kind, hash, json);
+  return hash && !doc?.verified ? null : doc;
 }
 
 // Keep the original URL on chain and in PostgreSQL. Only rewrite the read.
@@ -85,7 +116,7 @@ function configuredGateways(): Gateway[] {
 const limiter = new ConcurrencyLimiter("IPFS", () =>
   getBoundedIntEnv("IPFS_MAX_CONCURRENCY", 3, 1, 16)
 );
-const inFlight = new Map<string, Promise<JsonObject | null>>();
+const inFlight = new Map<string, Promise<MetadataDocument | null>>();
 const cooldown = new Map<string, number>();
 const failures = new Map<string, { attempts: number; next: number }>();
 let warnedMissingGateways = false;
@@ -98,7 +129,7 @@ function retryDelay(value: unknown): number {
 
 async function retrieve(path: string, kind: MetadataKind, hash?: string | null) {
   const gateways = configuredGateways();
-  let partial: JsonObject | null = null;
+  let partial: MetadataDocument | null = null;
   if (!gateways.length && !warnedMissingGateways) {
     console.warn("[IPFS] No read gateway configured. Set IPFS_PRIMARY_GATEWAY.");
     warnedMissingGateways = true;
@@ -125,23 +156,18 @@ async function retrieve(path: string, kind: MetadataKind, hash?: string | null) 
       }
       if (!challenged && res.status === 200) {
         reason = "invalid metadata";
-        // Verify the original bytes, before JSON parsing or reformatting.
-        if (hash && blake2bHex(res.data, undefined, 32) !== hash.toLowerCase()) {
-          reason = "anchor hash mismatch";
-        } else {
-          const data: unknown = JSON.parse(res.data.toString("utf8"));
-          if (isObject(data) && isMetadata(data, kind)) {
-            // Without an anchor hash a truncated provider response can still be
-            // valid JSON. Prefer a complete document if the fallback has one.
-            if (!hash && kind === "proposal" && !isSurveyAnchor(data) && isObject(data.body) &&
-                (!nonblank(data.body.title) || data.body.title.trim() === "Untitled Proposal" ||
-                 !nonblank(data.body.abstract) || !nonblank(data.body.rationale))) {
-              partial ??= data;
-              continue;
-            }
-            return data;
+        const doc = parseMetadataBytes(res.data, kind, hash);
+        if (doc) {
+          const { data } = doc;
+          if (!hash && kind === "proposal" && !isSurveyAnchor(data) && isObject(data.body) &&
+              (!nonblank(data.body.title) || data.body.title.trim() === "Untitled Proposal" ||
+               !nonblank(data.body.abstract) || !nonblank(data.body.rationale))) {
+            partial ??= doc;
+            continue;
           }
+          return doc;
         }
+        if (hash) reason = "invalid metadata or anchor hash mismatch";
       }
     } catch {
       // Axios errors include request headers. Never log them or signed URLs.

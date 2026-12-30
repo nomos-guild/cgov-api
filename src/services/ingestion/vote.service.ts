@@ -7,9 +7,9 @@ import { VoteType, VoterType } from "@prisma/client";
 import { prisma } from "../prisma";
 import { getKoiosPressureState } from "../koios";
 import { listVotes } from "../governanceProvider";
-import { fetchJsonWithBrowserLikeClient } from "../remoteMetadata.service";
+import { fetchMetadataDocument } from "../remoteMetadata.service";
 import { fetchTxMetadataByHash } from "../txMetadata.service";
-import { isMetadata } from "../ipfsMetadata.service";
+import { isMetadata, metadataDocument, type MetadataDocument } from "../ipfsMetadata.service";
 import {
   ensureVoterExists,
   preloadVotersForVotes,
@@ -28,7 +28,7 @@ import type { IngestionDbClient } from "./dbSession";
 import { withIngestionDbRead, withIngestionDbWrite } from "./dbSession";
 
 // An anchor URL alone is insufficient when the expected hash differs.
-const voteMetadataCache = new Map<string, string>();
+const voteMetadataCache = new Map<string, Pick<MetadataDocument, "json" | "verified">>();
 const voteTxMetadataCache = new Map<string, Record<string, unknown> | Array<Record<string, unknown>> | null>();
 
 export interface VoteIngestionRunCache {
@@ -43,18 +43,20 @@ export function createVoteIngestionRunCache(): VoteIngestionRunCache {
   };
 }
 
-async function getVoteRationaleJson(vote: KoiosVote): Promise<string | undefined> {
-  if (isMetadata(vote.meta_json, "vote")) return JSON.stringify(vote.meta_json);
+async function fetchVoteRationale(vote: KoiosVote, reuseStored: boolean) {
   if (!vote.meta_url) return undefined;
   const key = JSON.stringify([vote.meta_url, vote.meta_hash]);
   const cached = voteMetadataCache.get(key);
+  // A verified copy obtained earlier in this sync can repair a second vote
+  // referencing the exact same document without another gateway request.
+  if (reuseStored) return cached?.verified ? cached : undefined;
   if (cached) return cached;
   try {
-    const meta = await fetchJsonWithBrowserLikeClient(vote.meta_url, "vote", vote.meta_hash);
-    if (isMetadata(meta, "vote")) {
-      const json = JSON.stringify(meta);
-      voteMetadataCache.set(key, json);
-      return json;
+    const meta = await fetchMetadataDocument(vote.meta_url, "vote", vote.meta_hash);
+    if (meta) {
+      const result = { json: meta.json, verified: meta.verified };
+      voteMetadataCache.set(key, result);
+      return result;
     }
   } catch {
     console.warn("[Metadata] Vote metadata unavailable", vote.vote_tx_hash);
@@ -62,7 +64,12 @@ async function getVoteRationaleJson(vote: KoiosVote): Promise<string | undefined
   return undefined;
 }
 
-type StoredAnchor = { anchorUrl: string | null; anchorHash: string | null };
+type StoredAnchor = {
+  anchorUrl: string | null;
+  anchorHash: string | null;
+  rationale: string;
+  usable: boolean;
+};
 
 // One batched read per window, only for votes that would otherwise need HTTP.
 async function loadStoredAnchors(db: IngestionDbClient, proposalId: string, votes: KoiosVote[]) {
@@ -77,13 +84,14 @@ async function loadStoredAnchors(db: IngestionDbClient, proposalId: string, vote
     })
   );
   for (const row of rows) {
+    if (!row.rationale?.trim()) continue;
+    let usable = false;
     try {
-      if (row.rationale && isMetadata(JSON.parse(row.rationale), "vote")) {
-        anchors.set(row.id, { anchorUrl: row.anchorUrl, anchorHash: row.anchorHash });
-      }
+      usable = isMetadata(JSON.parse(row.rationale), "vote");
     } catch {
-      // Invalid legacy JSON is eligible for repair.
+      // A legacy text rationale can only be replaced by verified content.
     }
+    anchors.set(row.id, { ...row, rationale: row.rationale, usable });
   }
   return anchors;
 }
@@ -880,9 +888,15 @@ async function ingestSingleVote(
   const voterKey = drepId ?? spoId ?? ccId ?? "unknown";
   const onchainVoteId = `${koiosVote.vote_tx_hash}:${proposalId}:${voterType}:${voterKey}`;
   const stored = storedAnchors.get(onchainVoteId);
-  const unchanged = stored && stored.anchorUrl === koiosVote.meta_url &&
+  const unchanged = stored?.usable && stored.anchorUrl === koiosVote.meta_url &&
     stored.anchorHash === (koiosVote.meta_hash ?? null);
-  const rationaleJson = unchanged ? undefined : await getVoteRationaleJson(koiosVote);
+  const inline = metadataDocument(koiosVote.meta_json, "vote", koiosVote.meta_hash);
+  const rationale = inline ?? await fetchVoteRationale(koiosVote, !!unchanged);
+  // Inline-only windows have no existing-rationale lookup. Use unverified
+  // inline data on create only. A remote miss in the existing batched read
+  // means the row has no usable rationale, so we may also fill that gap.
+  const updateRationale = rationale && (!unchanged || stored?.rationale !== rationale.json) &&
+    (rationale.verified || (!inline && !stored));
   let txMetadata:
     | Record<string, unknown>
     | Array<Record<string, unknown>>
@@ -934,7 +948,7 @@ async function ingestSingleVote(
     responseEpoch: koiosVote.epoch_no ?? undefined,
     anchorUrl: koiosVote.meta_url ?? undefined,
     anchorHash: koiosVote.meta_hash ?? undefined,
-    rationale: rationaleJson,
+    rationale: rationale?.json,
     surveyResponse: surveyResponseJson,
     surveyResponseSurveyTxId: surveyResponse?.surveyTxId,
     surveyResponseResponderRole: surveyResponse?.responderRole,
@@ -955,8 +969,8 @@ async function ingestSingleVote(
       },
       update: {
         ...voteData,
-        // Never associate a previous rationale with a different failed anchor.
-        ...(stored && !rationaleJson && { anchorUrl: undefined, anchorHash: undefined }),
+        // Treat a rationale and its anchor as one unit.
+        ...(!updateRationale && { rationale: undefined, anchorUrl: undefined, anchorHash: undefined }),
       },
     })
   );

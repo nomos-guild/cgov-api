@@ -21,8 +21,7 @@ import { getKoiosCurrentEpoch } from "./sync-utils";
 import {
   extractProposalMetadata,
   fetchLinkedSurveyDetails,
-  meaningfulTitle,
-  readStoredProposalMetadata,
+  proposalTextUpdates,
 } from "./proposalMetadata.service";
 import {
   deriveProposalStatus,
@@ -359,10 +358,8 @@ export async function ingestProposalData(
       deferStatusFinalization
     );
 
-    // 5. An unavailable anchor must never erase last-known-good data. Only
-    // fill missing columns, and never replace a document with a partial one.
-    const stored = readStoredProposalMetadata(existingProposal?.metadata);
-    const info = await extractProposalMetadata(koiosProposal, stored);
+    // 5. Repair from verified content in the same upsert as the status update.
+    const info = await extractProposalMetadata(koiosProposal, existingProposal);
     const { title, description, rationale, metadata } = info;
     const surveyLink = parseGovernanceSurveyLink(metadata);
     const surveyTxId = surveyLink.surveyTxId && /^[a-f0-9]{64}$/i.test(surveyLink.surveyTxId)
@@ -382,11 +379,9 @@ export async function ingestProposalData(
       ? JSON.stringify(linkedSurveyDetails)
       : null;
     const updateInfoFields = {
-      ...(meaningfulTitle(title) && !meaningfulTitle(existingProposal?.title ?? "") && { title }),
-      ...(description && !existingProposal?.description?.trim() && { description }),
-      ...(rationale && !existingProposal?.rationale?.trim() && { rationale }),
-      ...(metadata && metadata !== stored?.metadata &&
-        (!existingProposal?.metadata || info.complete) &&
+      ...proposalTextUpdates(existingProposal, info),
+      ...(metadata && metadata !== existingProposal?.metadata &&
+        (!existingProposal?.metadata || (info.verified && info.complete)) &&
         (!existingProposal?.linkedSurveyTxId || sameSurvey) && { metadata }),
       ...(canSaveLink && !sameSurvey && { linkedSurveyTxId: surveyTxId }),
       ...(serializedLinkedSurveyDetails && { surveyDetails: serializedLinkedSurveyDetails }),
@@ -437,6 +432,9 @@ export async function ingestProposalData(
         })
     );
 
+    if (isUpdate && info.verified && Object.keys(updateInfoFields).length) {
+      console.log("[Metadata] Verified proposal repair", proposal.proposalId, Object.keys(updateInfoFields));
+    }
     console.log(
       `[Proposal Ingest] ${isUpdate ? "Updated" : "Created"} proposal - ` +
       `proposalId: ${proposal.proposalId}, ` +

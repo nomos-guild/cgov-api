@@ -74,6 +74,17 @@ it("discards a well-formed document with the wrong hash", async () => {
   expect(get).toHaveBeenCalledTimes(2);
 });
 
+it("checks the original bytes of ordinary HTTPS anchors and ignores self-reported verification", async () => {
+  const hash = blake2bHex(bytes, undefined, 32);
+  get.mockResolvedValueOnce({
+    ...ok, data: Buffer.from(JSON.stringify({ verified: true, body: { title: "Wrong" } })),
+  }).mockResolvedValueOnce(ok);
+  const url = "https://example.com/proposal.json";
+  expect(await read(url, "proposal", hash)).toBeNull();
+  expect(await read(url, "proposal", hash)).toEqual(proposal);
+  expect(get.mock.calls[0][1].responseType).toBe("arraybuffer");
+});
+
 it("prefers a complete fallback document to partial JSON with no anchor hash", async () => {
   get.mockResolvedValueOnce({ ...ok, data: Buffer.from('{"body":{"title":"Incomplete"}}') })
     .mockResolvedValueOnce(ok);

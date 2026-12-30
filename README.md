@@ -73,8 +73,18 @@ avoid unnecessary downloads. IPFS reads try the primary then the fallback,
 with up to `IPFS_MAX_CONCURRENCY=3` concurrent reads per process, a
 `IPFS_TIMEOUT_MS=10000` timeout per gateway and a 2 MiB response limit.
 Repeated failures back off in memory. Without a gateway, IPFS reads are
-skipped. Failed reads preserve saved metadata. Missing data can be filled
-when the item is ingested again. This does not schedule a historical backfill.
+skipped. Failed reads preserve saved metadata.
+
+During the normal sync, a conflicting proposal title, description or rationale
+can be corrected when the document matches the anchor hash supplied by Koios.
+The original JSON is kept so later syncs can check it locally. If saved and
+incoming fields disagree and verification fails, sync keeps the saved values.
+For votes, inline metadata without a verified hash can populate a new row.
+It cannot replace an existing rationale. Sync reuses the existing batch read
+for votes needing a download. Invalid vote choices, roles or mismatched proposal
+IDs are skipped and the sync reports a partial result so the proposal can retry.
+There is no historical scan or separate repair schedule. A closed proposal
+or a plausible cached record with no conflicting evidence can remain unchanged.
 
 Before deploying, configure GitHub Actions variables `IPFS_PRIMARY_GATEWAY`
 and `IPFS_FALLBACK_GATEWAY` and secrets `FILEBASE_GATEWAY_TOKEN`,

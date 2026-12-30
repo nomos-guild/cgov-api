@@ -76,17 +76,19 @@ describe("voterIngestion.service", () => {
       iconUrl: null,
     });
     tx.sPO.createMany.mockResolvedValue({ count: 0 });
-    tx.sPO.findUnique.mockResolvedValue({ poolId: "pool1" });
+    tx.sPO.findUnique.mockResolvedValue({ poolId: "pool1", votingPower: null });
 
     await expect(ensureVoterExists("SPO", "pool1", tx)).resolves.toEqual({
       voterId: "pool1",
       created: false,
       updated: false,
+      votingPower: null,
     });
 
     expect(tx.sPO.createMany).toHaveBeenCalledTimes(1);
     expect(tx.sPO.findUnique).toHaveBeenCalledWith({
       where: { poolId: "pool1" },
+      select: { poolId: true, votingPower: true },
     });
   });
 
@@ -118,8 +120,8 @@ describe("voterIngestion.service", () => {
 
   it("preloads voters once per unique role/id pair", async () => {
     const tx = createTxMock();
-    tx.drep.findMany.mockResolvedValue([{ drepId: "drep_existing" }]);
-    tx.sPO.findMany.mockResolvedValue([{ poolId: "pool_existing" }]);
+    tx.drep.findMany.mockResolvedValue([{ drepId: "drep_existing", votingPower: 42n }]);
+    tx.sPO.findMany.mockResolvedValue([{ poolId: "pool_existing", votingPower: 0n }]);
     tx.cC.findMany.mockResolvedValue([]);
     tx.cC.createMany.mockResolvedValue({ count: 1 });
     mockGetCommitteeInfo.mockResolvedValue({
@@ -142,17 +144,23 @@ describe("voterIngestion.service", () => {
       voterId: "drep_existing",
       created: false,
       updated: false,
+      votingPower: 42n,
     });
     expect(preloaded.get("SPO:pool_existing")).toEqual({
       voterId: "pool_existing",
       created: false,
       updated: false,
+      votingPower: 0n,
     });
     expect(preloaded.get("ConstitutionalCommittee:cc_new")).toEqual({
       voterId: "cc_new",
       created: true,
       updated: false,
     });
+    expect(tx.drep.findMany).toHaveBeenCalledTimes(1);
+    expect(tx.sPO.findMany).toHaveBeenCalledTimes(1);
+    expect(tx.drep.findUnique).not.toHaveBeenCalled();
+    expect(tx.sPO.findUnique).not.toHaveBeenCalled();
     expect(tx.cC.createMany).toHaveBeenCalledTimes(1);
   });
 });
