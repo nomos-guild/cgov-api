@@ -46,7 +46,12 @@ export async function runDrepDelegatorSyncWithDailyRetry(
     last = await syncDrepDelegationChanges(db);
   }
 
-  const finalFullSuccess = last.failed.length === 0;
+  if (last.skipped) return { kind: "skipped", result: last };
+  // A failed fetch now leaves state and history untouched.
+  if (last.failed.length) {
+    return { kind: "completed", result: last, itemsProcessed: 0, lockResult: "partial" };
+  }
+  const finalFullSuccess = !last.clearsBlocked && !last.deferredConflicts;
 
   const itemsProcessed =
     completedSyncCalls === 2

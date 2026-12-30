@@ -61,6 +61,8 @@ type PrismaMockOptions = {
   backfillStatus?: any;
   phase3Status?: any;
   clearGuardStatus?: any;
+  sweep?: string[];
+  lastFull?: Date;
   existingStakeAddresses?: string[];
   existingStates?: Array<{
     stakeAddress: string;
@@ -87,12 +89,13 @@ function createPrismaMock(options: PrismaMockOptions = {}) {
   const syncState = options.syncState ?? { lastProcessedEpoch: 600 };
 
   const prisma = {
-    $executeRaw: jest.fn().mockResolvedValue(1),
+    $executeRaw: jest.fn().mockImplementation(async (_sql, rows) => rows.values.length / 5),
     $queryRaw: jest.fn().mockResolvedValue([{ acquired: true }]),
-    $transaction: undefined as any,
+    $transaction: jest.fn().mockImplementation(async (fn) => fn(prisma)),
     drep: {
       findMany: jest.fn().mockResolvedValue(drepRows),
     },
+    drepLifecycleEvent: { findMany: jest.fn().mockResolvedValue([]) },
     epochAnalyticsSync: {
       findFirst: jest
         .fn()
@@ -102,6 +105,7 @@ function createPrismaMock(options: PrismaMockOptions = {}) {
     },
     stakeAddress: {
       findMany: jest.fn().mockImplementation(async (args: any) => {
+        if (args?.take) return (options.sweep ?? []).map(stakeAddress => ({ stakeAddress }));
         const where = args?.where;
         if (where?.stakeAddress?.gt !== undefined) {
           return [];
@@ -116,6 +120,7 @@ function createPrismaMock(options: PrismaMockOptions = {}) {
       })),
     },
     stakeDelegationState: {
+      findFirst: jest.fn().mockResolvedValue(existingStates[0] ?? null),
       count: jest.fn().mockImplementation(async ({ where }: any) => {
         if (where?.drepId?.not === null) {
           return existingStates.filter((row) => row.drepId !== null).length;
@@ -158,7 +163,7 @@ function createPrismaMock(options: PrismaMockOptions = {}) {
         return {};
       }),
       updateMany: jest.fn().mockImplementation(async ({ where, data }: any) => {
-        const requested = new Set(where?.stakeAddress?.in ?? []);
+        const requested = new Set(where.OR.map((r: any) => r.stakeAddress));
         let count = 0;
         for (const row of existingStates) {
           if (requested.has(row.stakeAddress) && row.drepId !== null) {
@@ -225,7 +230,7 @@ function createPrismaMock(options: PrismaMockOptions = {}) {
         accountInfoStakeCursor: null,
         drepShardIndex: 0,
         phase3CheckpointJson: null,
-        lastFullAllDrepsScanAt: null,
+        lastFullAllDrepsScanAt: options.lastFull ?? null,
       }),
       update: jest.fn().mockResolvedValue({}),
     },
@@ -267,10 +272,12 @@ function createPrismaMock(options: PrismaMockOptions = {}) {
 }
 
 describe("delegation-sync.service", () => {
+  const originalForce = process.env.FORCE_DREP_DELEGATION_BACKFILL;
   let logSpy: jest.SpyInstance;
   let warnSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    process.env.FORCE_DREP_DELEGATION_BACKFILL = "false";
     mockGetAccountInfoBatch.mockReset();
     mockGetAccountUpdateHistoryBatch.mockReset();
     mockGetTxInfoBatch.mockReset();
@@ -290,6 +297,8 @@ describe("delegation-sync.service", () => {
   });
 
   afterEach(() => {
+    if (originalForce == null) delete process.env.FORCE_DREP_DELEGATION_BACKFILL;
+    else process.env.FORCE_DREP_DELEGATION_BACKFILL = originalForce;
     logSpy.mockRestore();
     warnSpy.mockRestore();
   });
@@ -392,6 +401,9 @@ describe("delegation-sync.service", () => {
       existingChangeRows: [],
       drepRows: [{ drepId: "drep_new" }],
     });
+    mockGetAccountInfoBatch.mockResolvedValue([
+      { stake_address: "stake_test1", status: "registered", delegated_drep: "drep_new" },
+    ]);
     mockListAllDrepDelegators.mockResolvedValue([
       { stake_address: "stake_test1", amount: "100", epoch_no: 601 },
     ]);
@@ -423,6 +435,9 @@ describe("delegation-sync.service", () => {
       ],
       drepRows: [{ drepId: "drep_new" }],
     });
+    mockGetAccountInfoBatch.mockResolvedValue([
+      { stake_address: "stake_test1", status: "registered", delegated_drep: "drep_new" },
+    ]);
 
     mockListAllDrepDelegators.mockResolvedValue([
       {
@@ -434,7 +449,7 @@ describe("delegation-sync.service", () => {
 
     const result = await syncDrepDelegationChanges(prisma);
 
-    expect(mockGetAccountUpdateHistoryBatch).toHaveBeenCalledTimes(1);
+    expect(mockGetAccountUpdateHistoryBatch).not.toHaveBeenCalled();
     expect(mockGetTxInfoBatch).toHaveBeenCalledTimes(0);
     expect(prisma.$executeRaw).toHaveBeenCalled();
     expect(prisma.stakeDelegationChange.createMany).toHaveBeenCalledWith({
@@ -481,7 +496,7 @@ describe("delegation-sync.service", () => {
     });
   });
 
-  it("reconciles stale delegated stake states absent from Koios snapshot", async () => {
+  it("never clears an address solely because it is absent from a full scan", async () => {
     const prisma = createPrismaMock({
       existingStakeAddresses: ["stake_kept", "stake_stale"],
       existingStates: [
@@ -510,18 +525,9 @@ describe("delegation-sync.service", () => {
 
     const result = await syncDrepDelegationChanges(prisma);
 
-    expect(prisma.stakeDelegationState.updateMany).toHaveBeenCalledWith({
-      where: {
-        stakeAddress: { in: ["stake_stale"] },
-        drepId: { not: null },
-      },
-      data: {
-        drepId: null,
-        amount: null,
-        delegatedEpoch: null,
-      },
-    });
-    expect(result.statesUpdated).toBe(1);
+    expect(prisma.stakeDelegationState.updateMany).not.toHaveBeenCalled();
+    expect(prisma.stakeDelegationChange.createMany).not.toHaveBeenCalled();
+    expect(result.statesUpdated).toBe(0);
   });
 
   it("resolves duplicate stake conflicts deterministically using account history", async () => {
@@ -566,7 +572,7 @@ describe("delegation-sync.service", () => {
     });
   });
 
-  it("blocks destructive clears on low-coverage snapshots until confirmation", async () => {
+  it("blocks destructive clears on low-coverage snapshots", async () => {
     const existingStates = Array.from({ length: 300 }, (_, index) => ({
       stakeAddress: `stake_${index}`,
       drepId: "drep_old",
@@ -580,6 +586,9 @@ describe("delegation-sync.service", () => {
       drepRows: [{ drepId: "drep_target" }],
     });
 
+    mockGetAccountInfoBatch.mockImplementation(async (addresses: string[]) =>
+      addresses.map(stake_address => ({ stake_address, status: "registered", delegated_drep: "drep_target" }))
+    );
     mockListAllDrepDelegators.mockResolvedValue(
       Array.from({ length: 10 }, (_, index) => ({
         stake_address: `stake_${index}`,
@@ -602,7 +611,7 @@ describe("delegation-sync.service", () => {
     expect(result.statesUpdated).toBe(10);
   });
 
-  it("allows destructive clears after repeated suspicious snapshot confirmation", async () => {
+  it("rejects repeated suspicious snapshots even with the same legacy fingerprint", async () => {
     const existingStates = Array.from({ length: 300 }, (_, index) => ({
       stakeAddress: `stake_${index}`,
       drepId: "drep_old",
@@ -622,6 +631,9 @@ describe("delegation-sync.service", () => {
       drepRows: [{ drepId: "drep_target" }],
     });
 
+    mockGetAccountInfoBatch.mockImplementation(async (addresses: string[]) =>
+      addresses.map(stake_address => ({ stake_address, status: "registered", delegated_drep: "drep_target" }))
+    );
     mockListAllDrepDelegators.mockResolvedValue(
       Array.from({ length: 10 }, (_, index) => ({
         stake_address: `stake_${index}`,
@@ -632,17 +644,11 @@ describe("delegation-sync.service", () => {
 
     await syncDrepDelegationChanges(prisma);
 
-    const expectedClear = new Set(
-      Array.from({ length: 290 }, (_, index) => `stake_${index + 10}`)
-    );
-    const updateCall = prisma.stakeDelegationState.updateMany.mock.calls[0]?.[0];
-    expect(updateCall?.where?.drepId).toEqual({ not: null });
-    expect(updateCall?.data).toEqual({
-      drepId: null,
-      amount: null,
-      delegatedEpoch: null,
-    });
-    expect(new Set(updateCall?.where?.stakeAddress?.in ?? [])).toEqual(expectedClear);
+    expect(prisma.stakeDelegationState.updateMany).not.toHaveBeenCalled();
+    expect(prisma.syncStatus.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { jobName: "drep-delegation-clear-guard" },
+      update: expect.objectContaining({ lastResult: "error" }),
+    }));
   });
 
   it("skips delegator count refresh when no DRep counts change", async () => {
@@ -672,9 +678,7 @@ describe("delegation-sync.service", () => {
     expect(result.statesUpdated).toBe(0);
   });
 
-  it("fails closed and skips writes when fetch failures exceed fixed threshold", async () => {
-    // maxFetchFailures = min(DREP_DELEGATION_MAX_FETCH_FAILURES, max(1, drepIds.length)).
-    // With default cap 10, need more than 10 failures while still having enough dreps (e.g. 12 dreps, 11 fail).
+  it("fails closed on many failed requests", async () => {
     const drepRows = [
       { drepId: "drep_ok" },
       ...Array.from({ length: 11 }, (_, i) => ({ drepId: `drep_fail_${i}` })),
@@ -704,8 +708,9 @@ describe("delegation-sync.service", () => {
     expect(result.failed).toHaveLength(11);
   });
 
-  it("continues with partial fetch failures under threshold and skips stale clears", async () => {
+  it("aborts after even one failure, including the account sweep and cursors", async () => {
     const prisma = createPrismaMock({
+      sweep: ["stake_stale"],
       drepRows: [{ drepId: "drep_ok" }, { drepId: "drep_fail" }],
       existingStates: [
         {
@@ -716,6 +721,9 @@ describe("delegation-sync.service", () => {
         },
       ],
     });
+    mockGetAccountInfoBatch.mockResolvedValue([
+      { stake_address: "stake_stale", status: "not registered", delegated_drep: null },
+    ]);
     mockListAllDrepDelegators.mockImplementation(async ({ drepId }: any) => {
       if (drepId === "drep_fail") {
         throw new Error("koios failure");
@@ -731,10 +739,189 @@ describe("delegation-sync.service", () => {
 
     const result = await syncDrepDelegationChanges(prisma);
 
-    expect(prisma.stakeDelegationState.createMany).toHaveBeenCalled();
+    expect(prisma.stakeDelegationState.createMany).not.toHaveBeenCalled();
     expect(prisma.stakeDelegationState.updateMany).not.toHaveBeenCalled();
-    expect(mockRefreshDrepDelegatorCounts).toHaveBeenCalledTimes(1);
+    expect(prisma.stakeDelegationChange.createMany).not.toHaveBeenCalled();
+    expect(prisma.delegationSyncCheckpoint.update).not.toHaveBeenCalled();
+    expect(mockRefreshDrepDelegatorCounts).not.toHaveBeenCalled();
     expect(result.failed).toHaveLength(1);
     expect(result.failed[0]?.drepId).toBe("drep_fail");
+  });
+
+  function sweepFixture(options: PrismaMockOptions = {}, n = 10) {
+    const rows = Array.from({ length: n }, (_, i) => ({
+      stakeAddress: "stake_" + i, drepId: "drep_target", amount: 100n, delegatedEpoch: 601,
+    }));
+    const prisma = createPrismaMock({
+      existingStakeAddresses: rows.map(r => r.stakeAddress),
+      existingStates: rows, sweep: ["stake_0"], ...options,
+    });
+    mockGetAccountInfoBatch.mockResolvedValue([
+      { stake_address: "stake_0", status: "not registered", delegated_drep: null },
+    ]);
+    mockListAllDrepDelegators.mockResolvedValue(rows.slice(1).map(r => ({
+      stake_address: r.stakeAddress, amount: "100", epoch_no: 601,
+    })));
+    return prisma;
+  }
+
+  it.each([
+    [598, 599, 600, 1],
+    [599, 599, 600, 0],
+    [600, 599, 600, 0],
+    [598, 600, 600, 0],
+    [null, 599, 600, 0],
+  ])("checks old epoch %s against retirement %s and re-registration %s before clearing a null account",
+    async (epoch, retired, registered, expected) => {
+      const prisma = sweepFixture({
+        existingStates: Array.from({ length: 10 }, (_, i) => ({
+          stakeAddress: "stake_" + i, drepId: "drep_target", amount: 100n,
+          delegatedEpoch: i === 0 ? epoch : 601,
+        })),
+      });
+      prisma.drepLifecycleEvent.findMany.mockResolvedValue([
+        { drepId: "drep_target", action: "registration", epochNo: registered },
+        { drepId: "drep_target", action: "registration", epochNo: 500 },
+        { drepId: "drep_target", action: "deregistration", epochNo: retired },
+      ]);
+      mockGetAccountInfoBatch.mockResolvedValue([
+        { stake_address: "stake_0", status: "registered", delegated_drep: null },
+      ]);
+      const result = await syncDrepDelegationChanges(prisma);
+      expect(result.statesUpdated).toBe(expected);
+      expect(result.changesInserted).toBe(expected);
+      expect(result.clearsBlocked).toBeUndefined();
+    });
+
+  it.each(["deregistration", "registration"])(
+    "does not create a stale listing that predates the last %s", async action => {
+      const prisma = createPrismaMock({ backfillStatus: { backfillCompletedAt: new Date() } });
+      prisma.drepLifecycleEvent.findMany.mockResolvedValue([
+        { drepId: "drep_target", action, epochNo: 602 },
+      ]);
+      mockListAllDrepDelegators.mockResolvedValue([
+        { stake_address: "stake_old", amount: "200", epoch_no: 580 },
+      ]);
+      const result = await syncDrepDelegationChanges(prisma);
+      expect(result.statesUpdated).toBe(0);
+      expect(prisma.stakeAddress.createMany).not.toHaveBeenCalled();
+      expect(prisma.stakeDelegationChange.createMany).not.toHaveBeenCalled();
+    });
+
+  it("keeps contradictory retired listings out of writes but includes them in coverage", async () => {
+    const prisma = sweepFixture();
+    prisma.drepLifecycleEvent.findMany.mockResolvedValue([
+      { drepId: "drep_target", action: "deregistration", epochNo: 602 },
+    ]);
+    mockGetAccountInfoBatch.mockResolvedValue([
+      { stake_address: "stake_0", status: "registered", delegated_drep: null },
+    ]);
+    const result = await syncDrepDelegationChanges(prisma);
+    expect(result.statesUpdated).toBe(0);
+    expect(result.clearsBlocked).toBeUndefined();
+    expect(prisma.stakeDelegationChange.createMany).not.toHaveBeenCalled();
+  });
+
+  it("commits a verified clearance with its history, using the old DRep as a precondition", async () => {
+    const prisma = sweepFixture();
+    const result = await syncDrepDelegationChanges(prisma);
+    expect(result).toMatchObject({ statesUpdated: 1, changesInserted: 1 });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.stakeDelegationState.updateMany).toHaveBeenCalledWith({
+      where: { OR: [{ stakeAddress: "stake_0", drepId: "drep_target" }] },
+      data: { drepId: null, amount: null, delegatedEpoch: null },
+    });
+    expect(prisma.stakeDelegationChange.createMany).toHaveBeenCalledWith({
+      data: [{ stakeAddress: "stake_0", fromDrepId: "drep_target", toDrepId: "", delegatedEpoch: -1 }],
+      skipDuplicates: true,
+    });
+  });
+
+  it("never appends undelegation history when the coverage guard blocks", async () => {
+    const prisma = sweepFixture({}, 300);
+    mockListAllDrepDelegators.mockResolvedValue([]);
+    await syncDrepDelegationChanges(prisma);
+    expect(prisma.stakeDelegationState.updateMany).not.toHaveBeenCalled();
+    expect(prisma.stakeDelegationChange.createMany).not.toHaveBeenCalled();
+    expect(prisma.syncStatus.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { jobName: "drep-delegation-clear-guard" },
+      update: expect.objectContaining({ itemsProcessed: 1, lastResult: "error" }),
+    }));
+  });
+
+  it.each([
+    { status: "registered", delegated_drep: null },
+    { status: "not registered" },
+    { status: "registered", delegated_drep: "drep_other" },
+    { status: "registered", delegated_drep: "" },
+  ])("preserves ambiguous or account-only state %o", async info => {
+    const prisma = sweepFixture();
+    mockGetAccountInfoBatch.mockResolvedValue([{ stake_address: "stake_0", ...info }]);
+    const result = await syncDrepDelegationChanges(prisma);
+    expect(result).toMatchObject({ statesUpdated: 0, changesInserted: 0 });
+  });
+
+  it("does not apply contradictory list and account observations", async () => {
+    const prisma = sweepFixture();
+    mockListAllDrepDelegators.mockResolvedValue([{ stake_address: "stake_0", amount: "200", epoch_no: 602 }]);
+    await syncDrepDelegationChanges(prisma);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("does not stall sharding on an imported database without a regular backfill row", async () => {
+    const prisma = sweepFixture({
+      lastFull: new Date(), drepRows: Array.from({ length: 8 }, (_, i) => ({
+        drepId: i ? "other_" + i : "drep_target",
+      })),
+    });
+    await syncDrepDelegationChanges(prisma);
+    expect(mockListAllDrepDelegators).toHaveBeenCalledTimes(1);
+    expect(prisma.stakeDelegationState.updateMany).not.toHaveBeenCalled();
+    expect(prisma.delegationSyncCheckpoint.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ drepShardIndex: 1 }),
+    }));
+  });
+
+  it("does not advance the cursor or insert history after a concurrent reassignment", async () => {
+    const prisma = sweepFixture();
+    prisma.stakeDelegationState.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(syncDrepDelegationChanges(prisma)).rejects.toThrow("state changed");
+    expect(prisma.stakeDelegationChange.createMany).not.toHaveBeenCalled();
+    expect(prisma.delegationSyncCheckpoint.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects incomplete account responses before writing", async () => {
+    const prisma = sweepFixture();
+    mockGetAccountInfoBatch.mockResolvedValue([]);
+    await expect(syncDrepDelegationChanges(prisma)).rejects.toThrow("Incomplete Koios");
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.delegationSyncCheckpoint.update).not.toHaveBeenCalled();
+  });
+
+  it("does not resurrect a cleared address from an unconfirmed shard listing", async () => {
+    const prisma = createPrismaMock({
+      lastFull: new Date(),
+      existingStakeAddresses: ["stake_inactive"],
+      existingStates: [{ stakeAddress: "stake_inactive", amount: null, delegatedEpoch: null, drepId: null }],
+    });
+    mockListAllDrepDelegators.mockResolvedValue([
+      { stake_address: "stake_inactive", amount: "50", epoch_no: 530 },
+    ]);
+    mockGetAccountInfoBatch.mockResolvedValue([
+      { stake_address: "stake_inactive", status: "registered", delegated_drep: null },
+    ]);
+    const result = await syncDrepDelegationChanges(prisma);
+    expect(result).toMatchObject({ statesUpdated: 0, changesInserted: 0, deferredConflicts: 1 });
+  });
+
+  it("does not treat an explicit abstention as an ordinary DRep", async () => {
+    const prisma = sweepFixture();
+    mockGetAccountInfoBatch.mockResolvedValue([
+      { stake_address: "stake_0", status: "registered", delegated_drep: "drep_always_abstain" },
+    ]);
+    const result = await syncDrepDelegationChanges(prisma);
+    expect(result).toMatchObject({ statesUpdated: 1, changesInserted: 1 });
+    expect(prisma.stakeDelegationState.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.stakeDelegationState.createMany).not.toHaveBeenCalled();
   });
 });

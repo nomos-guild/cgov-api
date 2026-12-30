@@ -1,5 +1,9 @@
 import axios from "axios";
 import type { KoiosSpo } from "../types/koios.types";
+import {
+  fetchIpfsMetadata, ipfsPath, metadataDocument, parseMetadataBytes,
+  type MetadataDocument, type MetadataKind,
+} from "./ipfsMetadata.service";
 
 export function normaliseToHttpUrl(rawUrl: string): string {
   if (!rawUrl) return rawUrl;
@@ -12,25 +16,27 @@ export function normaliseToHttpUrl(rawUrl: string): string {
   return `https://${trimmed}`;
 }
 
-export function normaliseMetadataUrl(rawUrl: string): string {
-  if (!rawUrl) {
-    return rawUrl;
-  }
-
-  const trimmed = rawUrl.trim();
-  if (trimmed.startsWith("ipfs://")) {
-    const ipfsHash = trimmed.replace("ipfs://", "");
-    return `https://ipfs.io/ipfs/${ipfsHash}`;
-  }
-
-  return normaliseToHttpUrl(trimmed);
+export async function fetchJsonWithBrowserLikeClient(
+  url: string, kind: MetadataKind = "pool", hash?: string | null
+): Promise<any | null> {
+  return (await fetchMetadataDocument(url, kind, hash))?.data ?? null;
 }
 
-export async function fetchJsonWithBrowserLikeClient(
+export async function fetchMetadataDocument(
   url: string,
+  kind: MetadataKind,
+  hash?: string | null,
   redirectDepth = 0
-): Promise<any | null> {
-  const targetUrl = normaliseMetadataUrl(url);
+): Promise<MetadataDocument | null> {
+  // IPFS is data only. Never execute a gateway's HTML or retry it via Chrome.
+  let path: string | null;
+  try {
+    path = ipfsPath(url);
+  } catch {
+    return null;
+  }
+  if (path) return fetchIpfsMetadata(path, kind, hash);
+  const targetUrl = normaliseToHttpUrl(url);
 
   if (redirectDepth > 5) {
     console.warn(
@@ -42,6 +48,7 @@ export async function fetchJsonWithBrowserLikeClient(
   try {
     const response = await axios.get(targetUrl, {
       timeout: 15000,
+      ...(hash && { responseType: "arraybuffer" as const, maxContentLength: 2 * 1024 * 1024 }),
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -51,7 +58,12 @@ export async function fetchJsonWithBrowserLikeClient(
     });
 
     if (response.status >= 200 && response.status < 300 && response.data) {
-      return response.data;
+      if (!hash) return metadataDocument(response.data, kind);
+      try {
+        return parseMetadataBytes(response.data, kind, hash);
+      } catch {
+        return null;
+      }
     }
   } catch (axiosError) {
     const msg =
@@ -130,8 +142,10 @@ export async function fetchJsonWithBrowserLikeClient(
         if (locationHeader) {
           try {
             const nextUrl = new URL(locationHeader, response.url()).toString();
-            return await fetchJsonWithBrowserLikeClient(
+            return await fetchMetadataDocument(
               nextUrl,
+              kind,
+              hash,
               redirectDepth + 1
             );
           } catch {
@@ -140,20 +154,12 @@ export async function fetchJsonWithBrowserLikeClient(
         }
       }
 
-      const contentType = (headers["content-type"] || "").toLowerCase();
-
-      if (contentType.includes("application/json")) {
-        try {
-          const text = await response.text();
-          return JSON.parse(text);
-        } catch {
-          // Fall through to generic parsing.
-        }
-      }
+      if (status < 200 || status >= 300) return null;
+      if (hash) return parseMetadataBytes(await response.buffer(), kind, hash);
 
       const text = await response.text();
       try {
-        return JSON.parse(text);
+        return metadataDocument(JSON.parse(text), kind);
       } catch {
         try {
           const fromWindow = await page.evaluate(() => {
@@ -167,7 +173,7 @@ export async function fetchJsonWithBrowserLikeClient(
             );
           });
 
-          return fromWindow ?? null;
+          return metadataDocument(fromWindow, kind);
         } catch {
           return null;
         }
@@ -235,7 +241,7 @@ export async function fetchPoolMetadata(
   let extendedUrl: string | null = null;
 
   if (koiosSpo.meta_url) {
-    const metaUrlFetch = normaliseMetadataUrl(koiosSpo.meta_url);
+    const metaUrlFetch = koiosSpo.meta_url;
 
     try {
       const metaFromBrowser = await fetchJsonWithBrowserLikeClient(metaUrlFetch);

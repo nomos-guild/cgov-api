@@ -48,8 +48,32 @@ jobs:
           docker push "${{ env.ARTIFACT_REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.SERVICE_NAME }}:${{ github.sha }}"
           docker push "${{ env.ARTIFACT_REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.SERVICE_NAME }}:latest"
 
-      - name: Deploy to Cloud Run
+      # Recreating a paused job enables it, including during a database cutover.
+      # Read state before changing the live revision. A failed lookup stops deployment.
+      - name: Identify paused Cloud Scheduler jobs
+        id: scheduler
+        shell: bash
         run: |
+          set -euo pipefail
+          paused=$(gcloud scheduler jobs list --location=${{ env.REGION }} \
+            --filter='state=PAUSED' --format='value(name.basename())' \
+            | jq -Rsc 'split("\n") | map(select(length > 0))')
+          echo "paused=$paused" >> "$GITHUB_OUTPUT"
+          echo "Paused jobs left unchanged: $paused" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy to Cloud Run
+        env:
+          IPFS_PRIMARY_GATEWAY: ${{ vars.IPFS_PRIMARY_GATEWAY }}
+          FILEBASE_GATEWAY_TOKEN: ${{ secrets.FILEBASE_GATEWAY_TOKEN }}
+          IPFS_FALLBACK_GATEWAY: ${{ vars.IPFS_FALLBACK_GATEWAY }}
+          PINATA_GATEWAY_KEY: ${{ secrets.PINATA_GATEWAY_KEY }}
+          PINATA_JWT: ${{ secrets.PINATA_JWT }}
+        run: |
+          : "${PINATA_JWT:?Missing Pinata upload credential}"
+          if [[ -z "$IPFS_PRIMARY_GATEWAY" && -z "$IPFS_FALLBACK_GATEWAY" ]]; then
+            echo "::error::Configure at least one IPFS gateway before deploying"
+            exit 1
+          fi
           gcloud run deploy ${{ env.SERVICE_NAME }} \
             --image="${{ env.ARTIFACT_REGISTRY }}/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.SERVICE_NAME }}:${{ github.sha }}" \
             --region=${{ env.REGION }} \
@@ -71,7 +95,11 @@ jobs:
             --set-env-vars="KOIOS_API_KEY=${{ secrets.KOIOS_API_KEY }}" \
             --set-env-vars="SERVER_API_KEY=${{ secrets.SERVER_API_KEY }}" \
             --set-env-vars="GH_API_TOKEN=${{ secrets.GH_API_TOKEN }}" \
-            --set-env-vars="IPFS_BLOCKFROST_API_KEY=${{ secrets.IPFS_BLOCKFROST_API_KEY }}" \
+            --set-env-vars="IPFS_PRIMARY_GATEWAY=$IPFS_PRIMARY_GATEWAY" \
+            --set-env-vars="FILEBASE_GATEWAY_TOKEN=$FILEBASE_GATEWAY_TOKEN" \
+            --set-env-vars="IPFS_FALLBACK_GATEWAY=$IPFS_FALLBACK_GATEWAY" \
+            --set-env-vars="PINATA_GATEWAY_KEY=$PINATA_GATEWAY_KEY" \
+            --set-env-vars="PINATA_JWT=$PINATA_JWT" \
             --set-env-vars="SIDANCLAW_API_URL=${{ vars.SIDANCLAW_API_URL || 'https://api.sidan.ai' }}" \
             --set-env-vars="SIDANCLAW_API_KEY=${{ secrets.SIDANCLAW_API_KEY }}" \
             --set-env-vars="SIDANCLAW_ASSISTANT_ID=${{ secrets.SIDANCLAW_ASSISTANT_ID }}"
@@ -83,6 +111,7 @@ jobs:
           echo "url=$URL" >> $GITHUB_OUTPUT
 
       - name: Create/Update Proposal Sync Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'drep-proposal-sync') }}
         run: |
           gcloud scheduler jobs delete drep-proposal-sync --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http drep-proposal-sync \
@@ -96,6 +125,7 @@ jobs:
             --description="Sync governance proposals from Koios API every 5 minutes"
 
       - name: Create/Update Voter Power Sync Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'drep-voter-power-sync') }}
         run: |
           gcloud scheduler jobs delete drep-voter-power-sync --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http drep-voter-power-sync \
@@ -109,6 +139,7 @@ jobs:
             --description="Sync DRep and SPO voting power from Koios API once daily at 00:08 UTC"
 
       - name: Create/Update DRep Inventory Sync Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'drep-inventory-sync') }}
         run: |
           gcloud scheduler jobs delete drep-inventory-sync --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http drep-inventory-sync \
@@ -122,6 +153,7 @@ jobs:
             --description="Sync DRep inventory + epoch snapshots every hour at minute 2"
 
       - name: Create/Update DRep Info Sync Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'drep-info-sync') }}
         run: |
           gcloud scheduler jobs delete drep-info-sync --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http drep-info-sync \
@@ -135,6 +167,7 @@ jobs:
             --description="Full DRep info refresh (slowest step, isolated) every hour at minute 22"
 
       - name: Create/Update Epoch Totals Sync Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'epoch-totals-sync') }}
         run: |
           gcloud scheduler jobs delete epoch-totals-sync --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http epoch-totals-sync \
@@ -148,6 +181,7 @@ jobs:
             --description="Sync epoch totals (circulation, treasury, delegated power) every hour at minute 42"
 
       - name: Create/Update DRep Lifecycle Sync Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'drep-lifecycle-sync') }}
         run: |
           gcloud scheduler jobs delete drep-lifecycle-sync --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http drep-lifecycle-sync \
@@ -161,6 +195,7 @@ jobs:
             --description="Sync DRep lifecycle events (registrations, deregistrations) every hour at minute 37"
 
       - name: Create/Update Pool Groups Sync Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'pool-groups-sync') }}
         run: |
           gcloud scheduler jobs delete pool-groups-sync --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http pool-groups-sync \
@@ -174,6 +209,7 @@ jobs:
             --description="Sync pool group mappings every hour at minute 47"
 
       - name: Create/Update Missing Epochs Backfill Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'missing-epochs-sync') }}
         run: |
           gcloud scheduler jobs delete missing-epochs-sync --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http missing-epochs-sync \
@@ -187,6 +223,7 @@ jobs:
             --description="Backfill missing epoch totals twice daily at 01:05 and 13:05 UTC"
 
       - name: Create/Update DRep Delegator Sync Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'drep-delegator-sync') }}
         run: |
           gcloud scheduler jobs delete drep-delegator-sync --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http drep-delegator-sync \
@@ -200,6 +237,7 @@ jobs:
             --description="Sync DRep delegation changes every hour at :52 UTC (staggered; matches DREP_DELEGATOR_SYNC_SCHEDULE default)"
 
       - name: Create/Update GitHub Discovery Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'github-discover') }}
         run: |
           gcloud scheduler jobs delete github-discover --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http github-discover \
@@ -213,6 +251,7 @@ jobs:
             --description="Discover GitHub repositories weekly (Sunday 03:00 UTC)"
 
       - name: Create/Update GitHub Active Repos Sync Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'github-sync-active') }}
         run: |
           gcloud scheduler jobs delete github-sync-active --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http github-sync-active \
@@ -228,6 +267,7 @@ jobs:
             --description="Sync active GitHub repos (326 repos) every 30 minutes"
 
       - name: Create/Update GitHub Moderate Repos Sync Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'github-sync-moderate') }}
         run: |
           gcloud scheduler jobs delete github-sync-moderate --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http github-sync-moderate \
@@ -243,6 +283,7 @@ jobs:
             --description="Sync moderate GitHub repos (519 repos) every 4 hours"
 
       - name: Create/Update GitHub Dormant Repos Sync Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'github-sync-dormant') }}
         run: |
           gcloud scheduler jobs delete github-sync-dormant --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http github-sync-dormant \
@@ -257,6 +298,7 @@ jobs:
             --description="Sync dormant GitHub repos (2982 repos) weekly on Sunday at 5am UTC"
 
       - name: Create/Update GitHub Backfill Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'github-backfill') }}
         run: |
           gcloud scheduler jobs delete github-backfill --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http github-backfill \
@@ -272,6 +314,7 @@ jobs:
             --description="Backfill GitHub historical data (10 repos/batch) every 2 hours at minute 15"
 
       - name: Create/Update GitHub Snapshot Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'github-snapshot') }}
         run: |
           gcloud scheduler jobs delete github-snapshot --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http github-snapshot \
@@ -286,6 +329,7 @@ jobs:
             --description="Snapshot GitHub stars/forks daily (01:00 UTC) - ~3827 repos in ~77 batches"
 
       - name: Create/Update GitHub Aggregation Scheduler Job
+        if: ${{ !contains(fromJSON(steps.scheduler.outputs.paused), 'github-aggregate') }}
         run: |
           gcloud scheduler jobs delete github-aggregate --location=${{ env.REGION }} --quiet || true
           gcloud scheduler jobs create http github-aggregate \

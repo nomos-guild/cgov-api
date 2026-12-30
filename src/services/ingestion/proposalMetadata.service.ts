@@ -1,130 +1,104 @@
 import { fetchTxMetadataByHash } from "../txMetadata.service";
-import { fetchJsonWithBrowserLikeClient } from "../remoteMetadata.service";
-import { withRetry } from "./utils";
-import {
-  extractSurveyDetails,
-  type SurveyDetails,
-} from "../../libs/surveyMetadata";
+import { fetchMetadataDocument } from "../remoteMetadata.service";
+import { isSurveyAnchor, metadataDocument, type MetadataDocument } from "../ipfsMetadata.service";
+import { extractSurveyDetails, type SurveyDetails } from "../../libs/surveyMetadata";
 import type { KoiosProposal } from "../../types/koios.types";
 
-export interface ExtractProposalMetadataOptions {
-  preferMetaUrlForMissingFields?: boolean;
-  retryMetaUrlFetch?: boolean;
+const UNTITLED = "Untitled Proposal";
+type ProposalText = { title: string; description: string | null; rationale: string | null };
+type StoredProposal = ProposalText & { metadata: string | null };
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value.trim() && !value.includes("\0") ? value : null;
+}
+
+function meaningfulTitle(value: string): boolean {
+  return !!text(value) && value.trim() !== UNTITLED;
+}
+
+function fields(doc: MetadataDocument | null) {
+  if (!doc) return null;
+  const body = doc.data.body as Record<string, unknown> | undefined;
+  const info = {
+    title: text(body?.title) ?? UNTITLED,
+    description: text(body?.abstract),
+    rationale: text(body?.rationale),
+    metadata: doc.json,
+    verified: doc.verified,
+  };
+  return { ...info, complete: isSurveyAnchor(doc.data) || !hasMissingProposalInfoFields(info) };
+}
+
+function readStored(raw?: string | null, hash?: string | null) {
+  if (!raw) return null;
+  try {
+    return fields(metadataDocument(JSON.parse(raw), "proposal", hash, raw));
+  } catch {
+    return null;
+  }
+}
+
+function conflicts(a?: ProposalText | null, b?: ProposalText | null) {
+  if (!a || !b) return false;
+  return (meaningfulTitle(a.title) && meaningfulTitle(b.title) && a.title !== b.title) ||
+    (!!text(a.description) && !!text(b.description) && a.description !== b.description) ||
+    (!!text(a.rationale) && !!text(b.rationale) && a.rationale !== b.rationale);
 }
 
 export async function extractProposalMetadata(
-  proposal: KoiosProposal,
-  options?: ExtractProposalMetadataOptions
-): Promise<{
-  title: string;
-  description: string | null;
-  rationale: string | null;
-  metadata: string | null;
-}> {
-  const preferMetaUrlForMissingFields =
-    options?.preferMetaUrlForMissingFields ?? false;
-  const retryMetaUrlFetch = options?.retryMetaUrlFetch ?? false;
+  proposal: KoiosProposal, existing?: StoredProposal | null
+) {
+  const hash = proposal.meta_hash;
+  const stored = readStored(existing?.metadata, hash);
+  if (stored?.verified) return stored;
 
-  if (proposal.meta_json?.body) {
-    const body = proposal.meta_json.body;
-    const fromBody = {
-      title: sanitizeText(body.title) || "Untitled Proposal",
-      description: sanitizeText(body.abstract),
-      rationale: sanitizeText(body.rationale),
-      metadata: JSON.stringify(proposal.meta_json),
-    };
+  const inline = fields(metadataDocument(proposal.meta_json, "proposal", hash));
+  if (inline?.verified) return inline;
 
-    if (
-      preferMetaUrlForMissingFields &&
-      hasMissingExtractedMetadataFields(fromBody) &&
-      proposal.meta_url
-    ) {
-      const fromUrl = await fetchMetadataFromUrl(
-        proposal.meta_url,
-        retryMetaUrlFetch
-      );
-      if (fromUrl) {
+  // A difference is a reason to check the original bytes, never sufficient
+  // evidence to replace nonempty columns. Consistent cached rows need no HTTP.
+  const conflict = conflicts(existing, stored) || conflicts(existing, inline) || conflicts(stored, inline);
+  if (!conflict && stored?.complete) return stored;
+  if (!conflict && inline?.complete) return inline;
+
+  if (proposal.meta_url && (!conflict || hash)) {
+    try {
+      const remote = fields(await fetchMetadataDocument(proposal.meta_url, "proposal", hash));
+      if (remote?.verified) return remote;
+      if (remote && !conflict && !conflicts(existing, remote) && !conflicts(stored, remote) &&
+          !conflicts(inline, remote)) {
+        if (remote.complete || !inline) return remote;
         return {
-          title:
-            isMeaningfulTitle(fromBody.title) && !isMissingText(fromBody.title)
-              ? fromBody.title
-              : fromUrl.title,
-          description:
-            !isMissingText(fromBody.description)
-              ? fromBody.description
-              : fromUrl.description,
-          rationale:
-            !isMissingText(fromBody.rationale)
-              ? fromBody.rationale
-              : fromUrl.rationale,
-          metadata: fromUrl.metadata ?? fromBody.metadata,
+          ...remote,
+          title: meaningfulTitle(remote.title) ? remote.title : inline.title,
+          description: remote.description ?? inline.description,
+          rationale: remote.rationale ?? inline.rationale,
         };
       }
+    } catch {
+      // Gateway retries are deferred. An unavailable anchor must not abort vote sync.
     }
-
-    return fromBody;
+    console.warn("[Metadata] Proposal metadata unavailable or inconsistent", proposal.proposal_id);
   }
-
-  if (proposal.meta_url) {
-    const fromUrl = await fetchMetadataFromUrl(
-      proposal.meta_url,
-      retryMetaUrlFetch
-    );
-    if (fromUrl) {
-      return fromUrl;
-    }
-  }
-
-  return {
-    title: "Untitled Proposal",
-    description: null,
-    rationale: null,
-    metadata: null,
+  if (conflict) console.warn("[Metadata] Unverified proposal conflict preserved", proposal.proposal_id);
+  return (!conflict && (inline ?? stored)) || {
+    title: UNTITLED, description: null, rationale: null, metadata: null, complete: false, verified: false,
   };
 }
 
-async function fetchMetadataFromUrl(
-  metaUrl: string,
-  retryMetaUrlFetch: boolean
-): Promise<{
-  title: string;
-  description: string | null;
-  rationale: string | null;
-  metadata: string | null;
-} | null> {
-  try {
-    const fetchOnce = async () => {
-      const metaData = await fetchJsonWithBrowserLikeClient(metaUrl);
-      if (!metaData) {
-        throw new Error("Metadata endpoint returned no JSON payload");
-      }
-      return {
-        title: sanitizeText(metaData?.body?.title) || "Untitled Proposal",
-        description: sanitizeText(metaData?.body?.abstract),
-        rationale: sanitizeText(metaData?.body?.rationale),
-        metadata: JSON.stringify(metaData),
-      };
-    };
-
-    if (!retryMetaUrlFetch) {
-      return await fetchOnce();
-    }
-
-    return withRetry(fetchOnce, {
-      maxRetries: 1,
-      baseDelay: 1000,
-      maxDelay: 2000,
-    });
-  } catch (error: any) {
-    const status = error.response?.status;
-    const errorMsg =
-      status === 404
-        ? `Metadata URL not found (404): ${metaUrl}`
-        : `Failed to fetch metadata from ${metaUrl}`;
-
-    console.warn(`[Metadata] ${errorMsg}`);
-    return null;
-  }
+// Reuse the original upsert. Unverified metadata may only fill gaps.
+export function proposalTextUpdates(
+  existing: StoredProposal | null, info: Awaited<ReturnType<typeof extractProposalMetadata>>
+) {
+  const { title, description, rationale, verified } = info;
+  return {
+    ...(meaningfulTitle(title) && title !== existing?.title &&
+      (verified || !meaningfulTitle(existing?.title ?? "")) && { title }),
+    ...(description && description !== existing?.description &&
+      (verified || !text(existing?.description)) && { description }),
+    ...(rationale && rationale !== existing?.rationale &&
+      (verified || !text(existing?.rationale)) && { rationale }),
+  };
 }
 
 export async function fetchLinkedSurveyDetails(
@@ -138,39 +112,14 @@ export async function fetchLinkedSurveyDetails(
   return extractSurveyDetails(metadata);
 }
 
-function sanitizeText(value: string | null | undefined): string | null {
-  if (value == null) return null;
-  return value;
-}
-
-function isMissingText(value: string | null | undefined): boolean {
-  return value == null || value.trim() === "";
-}
-
-function isMeaningfulTitle(value: string | null | undefined): boolean {
-  return !isMissingText(value) && value !== "Untitled Proposal";
-}
-
-function hasMissingExtractedMetadataFields(fields: {
+function hasMissingProposalInfoFields(fields: {
   title: string;
   description: string | null;
   rationale: string | null;
 }): boolean {
   return (
-    !isMeaningfulTitle(fields.title) ||
-    isMissingText(fields.description) ||
-    isMissingText(fields.rationale)
-  );
-}
-
-export function hasMissingProposalInfoFields(fields: {
-  title: string;
-  description: string | null;
-  rationale: string | null;
-}): boolean {
-  return (
-    !isMeaningfulTitle(fields.title) ||
-    isMissingText(fields.description) ||
-    isMissingText(fields.rationale)
+    !meaningfulTitle(fields.title) ||
+    !text(fields.description) ||
+    !text(fields.rationale)
   );
 }

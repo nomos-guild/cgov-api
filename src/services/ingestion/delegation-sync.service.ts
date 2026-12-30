@@ -5,7 +5,13 @@
  * - syncDrepDelegationChanges: Syncs delegation states and change log
  */
 
-import { randomUUID } from "crypto";
+import {
+  accountEvidence,
+  assessDelegationCoverage,
+  conflictsWithRegistration,
+  corroboratesExit,
+  registrationHistory,
+} from "./delegation-reconciliation";
 import { Prisma, type StakeDelegationSyncState, type SyncStatus } from "@prisma/client";
 import {
   getAccountInfoBatch,
@@ -14,6 +20,7 @@ import {
   listAllDrepDelegators,
 } from "../governanceProvider";
 import type {
+  KoiosAccountInfo,
   KoiosDrepDelegator,
   KoiosAccountUpdateHistoryEntry,
   KoiosTxInfo,
@@ -31,7 +38,6 @@ import {
   KOIOS_ACCOUNT_UPDATE_HISTORY_BATCH_SIZE,
   chunkArray,
   getKoiosCurrentEpoch,
-  Phase3Checkpoint,
 } from "./sync-utils";
 import { getBoundedIntEnv } from "./syncLock";
 import {
@@ -61,14 +67,7 @@ const KOIOS_HEAVY_DREP_DELEGATORS_LANE_JOB_NAME =
 const DELEGATION_FULL_SCAN_WINDOW_JOB_NAME =
   "drep-delegation-full-scan-window";
 const DELEGATION_CLEAR_GUARD_JOB_NAME = "drep-delegation-clear-guard";
-const DREP_DELEGATION_MAX_FETCH_FAILURES = 10;
 const HEAVY_LANE_LOCK_TTL_MS = 2 * 60 * 60 * 1000;
-const DELEGATION_CLEAR_MIN_COVERAGE_RATIO = 0.9;
-const DELEGATION_CLEAR_HIGH_CLEAR_RATIO = 0.35;
-const DELEGATION_CLEAR_BASELINE_MIN_ACTIVE_STAKES = 200;
-const DELEGATION_CONFLICT_STAKE_SAMPLE_LIMIT = 10;
-/** Page size when scanning active delegation rows for stale-state reconciliation (memory bound). */
-const STALE_DELEGATION_STATE_PAGE_SIZE = 5000;
 
 // ============================================================
 // Result Types
@@ -82,6 +81,8 @@ export interface SyncDrepDelegationChangesResult {
   delegatorsProcessed: number;
   statesUpdated: number;
   changesInserted: number;
+  clearsBlocked?: boolean;
+  deferredConflicts?: number;
   failed: Array<{ drepId: string; error: string }>;
   skipped?: boolean;
   skipReason?: string;
@@ -131,56 +132,6 @@ function sortAccountUpdates(
 
 type DelegatorCandidate = { drepId: string; delegator: KoiosDrepDelegator };
 
-/** Built-in delegation targets are not tracked here (would imply huge /drep_delegators load). */
-function stripCardanoAlwaysDelegationTargetsFromTrackedDelegators(
-  allDelegatorsByStake: Map<string, DelegatorCandidate>,
-  stakesWithUndelegatedAccountInfo: Set<string>,
-  allStakeAddresses: Set<string>
-): number {
-  let stripped = 0;
-  for (const [stakeAddress, cand] of [...allDelegatorsByStake.entries()]) {
-    if (isCardanoAlwaysDelegationDrepId(cand.drepId)) {
-      allDelegatorsByStake.delete(stakeAddress);
-      stakesWithUndelegatedAccountInfo.add(stakeAddress);
-      allStakeAddresses.add(stakeAddress);
-      stripped += 1;
-    }
-  }
-  return stripped;
-}
-
-type DuplicateConflictResolutionMethod =
-  | "history-epoch-slot-block-time"
-  | "epoch"
-  | "deterministic-tie-break";
-
-function chooseDeterministicCandidate(
-  candidates: DelegatorCandidate[]
-): {
-  winner: DelegatorCandidate;
-  method: Exclude<DuplicateConflictResolutionMethod, "history-epoch-slot-block-time">;
-} {
-  const sorted = [...candidates].sort((a, b) => {
-    const epochA = a.delegator.epoch_no ?? -1;
-    const epochB = b.delegator.epoch_no ?? -1;
-    if (epochA !== epochB) return epochB - epochA;
-
-    const amountA = BigInt(a.delegator.amount);
-    const amountB = BigInt(b.delegator.amount);
-    if (amountA !== amountB) return amountA > amountB ? -1 : 1;
-
-    return a.drepId.localeCompare(b.drepId);
-  });
-
-  const winner = sorted[0]!;
-  const winnerEpoch = winner.delegator.epoch_no ?? -1;
-  const nextEpoch = sorted[1]?.delegator.epoch_no ?? -1;
-  return {
-    winner,
-    method: winnerEpoch !== nextEpoch ? "epoch" : "deterministic-tie-break",
-  };
-}
-
 function resolveConflictWithHistory(
   candidates: DelegatorCandidate[],
   historyEntries: KoiosAccountUpdateHistoryEntry[] | undefined
@@ -188,138 +139,13 @@ function resolveConflictWithHistory(
   if (!historyEntries || historyEntries.length === 0) return null;
   const latestDelegation = sortAccountUpdates(historyEntries)
     .filter((entry) => entry?.action_type?.includes("delegation_drep"))
-    .reverse()
-    .find((entry) => extractDelegatedDrepId(entry));
+    .at(-1);
   const delegatedDrepId = latestDelegation
     ? extractDelegatedDrepId(latestDelegation)
     : null;
-  if (!delegatedDrepId) return null;
+  if (!delegatedDrepId || latestDelegation?.epoch_no == null ||
+      candidates.some(c => (c.delegator.epoch_no ?? -1) > latestDelegation.epoch_no!)) return null;
   return candidates.find((candidate) => candidate.drepId === delegatedDrepId) ?? null;
-}
-
-interface ClearGuardCheckpoint {
-  pendingConfirmation: boolean;
-  fingerprint: string;
-  reasons: string[];
-  activeDelegationStateCount: number;
-  snapshotStakeCount: number;
-  toClearCount: number;
-  coverageRatio: number;
-  clearRatio: number;
-  observedAt: string;
-}
-
-function buildClearGuardFingerprint(input: {
-  activeDelegationStateCount: number;
-  snapshotStakeCount: number;
-  toClearCount: number;
-}): string {
-  return `${input.activeDelegationStateCount}|${input.snapshotStakeCount}|${input.toClearCount}`;
-}
-
-function parseClearGuardCheckpoint(raw: unknown): ClearGuardCheckpoint | null {
-  if (typeof raw !== "string" || raw.length === 0) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<ClearGuardCheckpoint>;
-    if (
-      typeof parsed?.pendingConfirmation === "boolean" &&
-      typeof parsed?.fingerprint === "string"
-    ) {
-      return parsed as ClearGuardCheckpoint;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function evaluateClearGuard(input: {
-  activeDelegationStateCount: number;
-  snapshotStakeCount: number;
-  toClearCount: number;
-  phase1DelegatorRows: number;
-  priorCheckpoint: ClearGuardCheckpoint | null;
-}): {
-  allowClear: boolean;
-  confirmedBySecondRun: boolean;
-  reasons: string[];
-  checkpoint: ClearGuardCheckpoint;
-} {
-  const {
-    activeDelegationStateCount,
-    snapshotStakeCount,
-    toClearCount,
-    phase1DelegatorRows,
-    priorCheckpoint,
-  } = input;
-
-  const coverageRatio =
-    activeDelegationStateCount > 0
-      ? snapshotStakeCount / activeDelegationStateCount
-      : 1;
-  const clearRatio =
-    activeDelegationStateCount > 0
-      ? toClearCount / activeDelegationStateCount
-      : 0;
-
-  const reasons: string[] = [];
-  if (
-    activeDelegationStateCount >= DELEGATION_CLEAR_BASELINE_MIN_ACTIVE_STAKES &&
-    coverageRatio < DELEGATION_CLEAR_MIN_COVERAGE_RATIO
-  ) {
-    reasons.push("low-coverage-ratio");
-  }
-  if (
-    activeDelegationStateCount >= DELEGATION_CLEAR_BASELINE_MIN_ACTIVE_STAKES &&
-    clearRatio > DELEGATION_CLEAR_HIGH_CLEAR_RATIO
-  ) {
-    reasons.push("high-clear-ratio");
-  }
-  if (
-    activeDelegationStateCount >= DELEGATION_CLEAR_BASELINE_MIN_ACTIVE_STAKES &&
-    snapshotStakeCount === 0
-  ) {
-    reasons.push("empty-snapshot-with-active-state");
-  }
-  if (phase1DelegatorRows < snapshotStakeCount) {
-    reasons.push("invalid-snapshot-cardinality");
-  }
-
-  const checkpoint: ClearGuardCheckpoint = {
-    pendingConfirmation: reasons.length > 0,
-    fingerprint: buildClearGuardFingerprint({
-      activeDelegationStateCount,
-      snapshotStakeCount,
-      toClearCount,
-    }),
-    reasons,
-    activeDelegationStateCount,
-    snapshotStakeCount,
-    toClearCount,
-    coverageRatio,
-    clearRatio,
-    observedAt: new Date().toISOString(),
-  };
-
-  if (reasons.length === 0) {
-    return {
-      allowClear: true,
-      confirmedBySecondRun: false,
-      reasons,
-      checkpoint,
-    };
-  }
-
-  const confirmedBySecondRun =
-    priorCheckpoint?.pendingConfirmation === true &&
-    priorCheckpoint.fingerprint === checkpoint.fingerprint;
-
-  return {
-    allowClear: confirmedBySecondRun,
-    confirmedBySecondRun,
-    reasons,
-    checkpoint,
-  };
 }
 
 function buildDrepChangeLogForStake(
@@ -445,18 +271,10 @@ async function fetchTxInfoByHashes(txHashes: string[]): Promise<KoiosTxInfo[]> {
   });
 }
 
-function delegationChangeKey(entry: {
-  stakeAddress: string;
-  fromDrepId: string;
-  toDrepId: string;
-  delegatedEpoch: number;
-}): string {
-  return `${entry.stakeAddress}|${entry.fromDrepId}|${entry.toDrepId}|${entry.delegatedEpoch}`;
-}
-
 async function updateStakeDelegationStateBatch(
   prisma: Prisma.TransactionClient,
   rows: Array<{
+    previousDrep: string | null;
     stakeAddress: string;
     drepId: string;
     amount: bigint;
@@ -471,7 +289,7 @@ async function updateStakeDelegationStateBatch(
     async () => {
       const values = Prisma.join(
         rows.map((row) =>
-          Prisma.sql`(${row.stakeAddress}, ${row.drepId}, ${row.amount}, ${row.delegatedEpoch})`
+          Prisma.sql`(${row.stakeAddress}, ${row.drepId}, ${row.amount}, ${row.delegatedEpoch}::int, ${row.previousDrep}::text)`
         )
       );
 
@@ -480,11 +298,13 @@ async function updateStakeDelegationStateBatch(
     SET
       "drep_id" = v."drep_id",
       "amount" = v."amount",
-      "delegated_epoch_no" = v."delegated_epoch_no"
+      "delegated_epoch_no" = v."delegated_epoch_no",
+      "updated_at" = CURRENT_TIMESTAMP
     FROM (
       VALUES ${values}
-    ) AS v("stake_address", "drep_id", "amount", "delegated_epoch_no")
+    ) AS v("stake_address", "drep_id", "amount", "delegated_epoch_no", "previous_drep")
     WHERE s."stake_address" = v."stake_address"
+      AND s."drep_id" IS NOT DISTINCT FROM v."previous_drep"
   `;
 
       return Number(updated);
@@ -740,9 +560,9 @@ async function backfillStakeDelegationHistory(
  * This keeps a compact change log and a current-state table instead of per-epoch snapshots.
  *
  * Three-phase approach:
- * - Phase 1: Collect all delegators from all DReps (only /drep_delegators calls)
+ * - Phase 1: Compare the rotating account sweep with a full or sharded DRep scan
  * - Phase 2: Identify NEW stake addresses and backfill history only for those
- * - Phase 3: Process delegator data to update states and detect changes (with checkpointing)
+ * - Phase 3: Apply atomic batches and advance the scan cursor after success
  */
 export async function syncDrepDelegationChanges(
   prisma: Prisma.TransactionClient
@@ -754,7 +574,6 @@ export async function syncDrepDelegationChanges(
     stakeDelegationChange: any;
     stakeDelegationSyncState: any;
     delegationSyncCheckpoint: any;
-    stakeDelegationStaging: any;
   };
   const currentEpoch = await getKoiosCurrentEpoch();
   const syncState = await withIngestionDbWrite(
@@ -787,7 +606,10 @@ export async function syncDrepDelegationChanges(
   const backfillCompleted = !!backfillStatus?.backfillCompletedAt;
   const hasBackfillCheckpoint =
     !!backfillStatus?.backfillCursor && !backfillCompleted;
-  const shouldBackfill = !backfillCompleted;
+  // An imported DB can have a completed scan (or forced replay) but no
+  // ordinary backfill status. Only bootstrap empty state or resume a real cursor.
+  const shouldBackfill = hasBackfillCheckpoint || (!backfillCompleted &&
+    !(await delegationClient.stakeDelegationState.findFirst({ select: { stakeAddress: true } })));
 
   const delegationWriterAcquired = await tryAcquireDelegationWriterLock(prisma);
   if (!delegationWriterAcquired) {
@@ -816,7 +638,7 @@ export async function syncDrepDelegationChanges(
   try {
   // For initial backfill, ensure DRep inventory is complete before proceeding.
   // Check if EpochAnalyticsSync has a recent drepsSyncedAt entry.
-  if (shouldBackfill) {
+  if (shouldBackfill || shouldForceBackfill) {
     const recentDrepSync = await (prisma as any).epochAnalyticsSync.findFirst({
       where: { drepsSyncedAt: { not: null } },
       orderBy: { epoch: "desc" },
@@ -858,6 +680,7 @@ export async function syncDrepDelegationChanges(
   }
 
   const drepIds = drepRows.map((row) => row.drepId).filter(Boolean);
+  if (!drepIds.length) throw new Error("Missing DRep inventory for delegation sync");
 
   console.log(
     `[DRep Delegation Sync] currentEpoch=${currentEpoch} lastProcessedEpoch=${lastProcessedEpoch} drepCount=${drepIds.length}`
@@ -870,7 +693,6 @@ export async function syncDrepDelegationChanges(
     `[DRep Delegation Sync] Phase 1: account_info sweep + Koios /drep_delegators...`
   );
 
-  const syncRunId = randomUUID();
   await withIngestionDbWrite(
     prisma,
     "delegation-sync.checkpoint.upsert",
@@ -881,32 +703,11 @@ export async function syncDrepDelegationChanges(
         update: {},
       })
   );
-  let checkpointRow = await delegationClient.delegationSyncCheckpoint.findUnique({
+  const checkpointRow = await delegationClient.delegationSyncCheckpoint.findUnique({
     where: { id: "default" },
   });
-  if (checkpointRow && !checkpointRow.phase3CheckpointJson) {
-    const legacyPhase3 = await (prisma as any).syncStatus.findUnique({
-      where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
-      select: { backfillCursor: true },
-    });
-    if (legacyPhase3?.backfillCursor) {
-      await withIngestionDbWrite(
-        prisma,
-        "delegation-sync.checkpoint.migrate-phase3",
-        () =>
-          delegationClient.delegationSyncCheckpoint.update({
-            where: { id: "default" },
-            data: { phase3CheckpointJson: legacyPhase3.backfillCursor },
-          })
-      );
-      checkpointRow = await delegationClient.delegationSyncCheckpoint.findUnique({
-        where: { id: "default" },
-      });
-    }
-  }
-
   const delegatorCandidatesByStake = new Map<string, DelegatorCandidate[]>();
-  const stakesWithUndelegatedAccountInfo = new Set<string>();
+  const accounts = new Map<string, KoiosAccountInfo>();
   let phase1DelegatorRows = 0;
 
   const acctCursor = checkpointRow?.accountInfoStakeCursor ?? null;
@@ -927,81 +728,24 @@ export async function syncDrepDelegationChanges(
         ? stakeBatch[stakeBatch.length - 1]!.stakeAddress
         : null;
 
-  if (stakeBatch.length > 0) {
-    const infos = await getAccountInfoBatch(
-      stakeBatch.map((r) => r.stakeAddress),
-      { source: "ingestion.delegation-sync.account-info" }
-    );
-    const stagingRows: Array<{
-      runId: string;
-      stakeAddress: string;
-      drepId: string | null;
-      amount: string | null;
-      delegatedEpochNo: number | null;
-      source: string;
-    }> = [];
-
+  async function collectAccountEvidence(requested: Set<string>) {
+    if (!requested.size) return;
+    const previousSize = accounts.size;
+    const infos = await getAccountInfoBatch([...requested], {
+      source: "ingestion.delegation-sync.account-info",
+    });
     for (const info of infos) {
-      const sa = info.stake_address;
-      if (typeof sa !== "string" || !sa) continue;
-      const drepRaw = info.delegated_drep;
-      const drep = typeof drepRaw === "string" ? drepRaw.trim() : "";
-      const amountStr =
-        (typeof info.total_balance === "string" && info.total_balance) ||
-        (typeof info.controlled_total_stake === "string" && info.controlled_total_stake) ||
-        "0";
-
-      if (!drep || isCardanoAlwaysDelegationDrepId(drep)) {
-        stakesWithUndelegatedAccountInfo.add(sa);
-        stagingRows.push({
-          runId: syncRunId,
-          stakeAddress: sa,
-          drepId: null,
-          amount: null,
-          delegatedEpochNo: null,
-          source: "account_info",
-        });
-        continue;
+      if (!requested.has(info?.stake_address) || accounts.has(info.stake_address)) {
+        throw new Error("Unexpected or duplicate stake in Koios account_info");
       }
-
-      const delegator: KoiosDrepDelegator = {
-        stake_address: sa,
-        amount: amountStr,
-        epoch_no: currentEpoch > 0 ? currentEpoch - 1 : null,
-      };
-      delegatorCandidatesByStake.set(sa, [{ drepId: drep, delegator }]);
-      stagingRows.push({
-        runId: syncRunId,
-        stakeAddress: sa,
-        drepId: drep,
-        amount: amountStr,
-        delegatedEpochNo:
-          typeof delegator.epoch_no === "number" ? delegator.epoch_no : null,
-        source: "account_info",
-      });
+      accounts.set(info.stake_address, info);
     }
-
-    if (stagingRows.length > 0) {
-      await withIngestionDbWrite(
-        prisma,
-        "delegation-sync.staging.createMany-account-info",
-        () =>
-          delegationClient.stakeDelegationStaging.createMany({
-            data: stagingRows,
-          })
-      );
+    if (accounts.size - previousSize !== requested.size) {
+      throw new Error(`Incomplete Koios account_info: ${accounts.size - previousSize}/${requested.size}`);
     }
   }
 
-  await withIngestionDbWrite(
-    prisma,
-    "delegation-sync.checkpoint.account-info-cursor",
-    () =>
-      delegationClient.delegationSyncCheckpoint.update({
-        where: { id: "default" },
-        data: { accountInfoStakeCursor: nextAcctCursor },
-      })
-  );
+  await collectAccountEvidence(new Set(stakeBatch.map(row => row.stakeAddress)));
 
   const msPerDay = 24 * 60 * 60 * 1000;
   const lastFullAt = checkpointRow?.lastFullAllDrepsScanAt
@@ -1058,11 +802,13 @@ export async function syncDrepDelegationChanges(
       (drepId) => drepId,
       async (drepId) => {
         const delegators = await fetchDelegatorsForDrep(drepId);
-        const validDelegators = (delegators ?? []).filter(
-          (row) => row?.stake_address && row?.amount
-        );
-        phase1DelegatorRows += validDelegators.length;
-        return { drepId, delegators: validDelegators };
+        if (!Array.isArray(delegators) || delegators.some(row =>
+          typeof row?.stake_address !== "string" || !row.stake_address.trim() ||
+          typeof row.amount !== "string" || !/^\d+$/.test(row.amount) ||
+          (row.epoch_no != null && (!Number.isSafeInteger(row.epoch_no) || row.epoch_no < 0))
+        )) throw new Error("Invalid Koios drep_delegators response");
+        phase1DelegatorRows += delegators.length;
+        return { drepId, delegators };
       },
       DREP_DELEGATION_SYNC_CONCURRENCY
     );
@@ -1079,239 +825,164 @@ export async function syncDrepDelegationChanges(
     );
   }
 
-  if (runFullAllDreps && delegatorFetchResult.failed.length === 0) {
-    await withIngestionDbWrite(
-      prisma,
-      "delegation-sync.checkpoint.full-dreps-scan",
-      () =>
-        delegationClient.delegationSyncCheckpoint.update({
-          where: { id: "default" },
-          data: {
-            lastFullAllDrepsScanAt: new Date(),
-          },
-        })
+  // Don't apply a partial snapshot or advance either cursor. The caller may
+  // retry this same shard. No staging rows are needed for an in-memory plan.
+  const failed = delegatorFetchResult.failed.map(f => ({ drepId: f.id, error: f.error }));
+  if (failed.length) {
+    const failure = {
+      isRunning: false, completedAt: new Date(), lastResult: "error", itemsProcessed: 0,
+      errorMessage: JSON.stringify({
+        type: "phase1-fetch-failures", failedCount: failed.length, failClosed: true,
+        drepIds: failed.slice(0, 20).map(f => f.drepId),
+      }),
+    };
+    await withIngestionDbWrite(prisma, "delegation-sync.fetch-failures", () =>
+      prisma.syncStatus.upsert({
+        where: { jobName: DELEGATION_FULL_SCAN_WINDOW_JOB_NAME },
+        create: { jobName: DELEGATION_FULL_SCAN_WINDOW_JOB_NAME,
+          displayName: "DRep Delegation Full Scan Window", ...failure },
+        update: failure,
+      })
     );
-  } else if (!runFullAllDreps && delegatorFetchResult.failed.length === 0) {
-    const prev = checkpointRow?.drepShardIndex ?? 0;
-    await withIngestionDbWrite(
-      prisma,
-      "delegation-sync.checkpoint.shard-advance",
-      () =>
-        delegationClient.delegationSyncCheckpoint.update({
-          where: { id: "default" },
-          data: { drepShardIndex: (prev + 1) % DREP_DELEGATION_SHARD_COUNT },
-        })
-    );
+    console.warn(`[DRep Delegation Sync] Skipped writes after ${failed.length} fetch failures`);
+    logIntegrityEvent({
+      stream: "delegation", unit: "drep-delegation-sync", outcome: "failed",
+      lagSeconds: Math.floor((Date.now() - startedAtMs) / 1000), partialFailures: failed.length,
+    });
+    return {
+      currentEpoch, lastProcessedEpoch, maxDelegationEpoch: lastProcessedEpoch,
+      drepsProcessed: delegatorFetchResult.successful.length,
+      delegatorsProcessed: 0, statesUpdated: 0, changesInserted: 0, failed,
+    };
   }
-
-  const shardStagingRows: Array<{
-    runId: string;
-    stakeAddress: string;
-    drepId: string | null;
-    amount: string | null;
-    delegatedEpochNo: number | null;
-    source: string;
-  }> = [];
 
   for (const { drepId, delegators } of delegatorFetchResult.successful) {
+    if (isCardanoAlwaysDelegationDrepId(drepId)) continue;
     for (const delegator of delegators) {
-      const stakeAddress = delegator.stake_address;
-      const candidates = delegatorCandidatesByStake.get(stakeAddress);
-      if (candidates) {
-        candidates.push({ drepId, delegator });
-      } else {
-        delegatorCandidatesByStake.set(stakeAddress, [{ drepId, delegator }]);
-      }
-      shardStagingRows.push({
-        runId: syncRunId,
-        stakeAddress,
-        drepId,
-        amount: String(delegator.amount),
-        delegatedEpochNo:
-          typeof delegator.epoch_no === "number" ? delegator.epoch_no : null,
-        source: "drep_delegators_shard",
-      });
+      const address = delegator.stake_address;
+      const candidates = delegatorCandidatesByStake.get(address);
+      if (candidates) candidates.push({ drepId, delegator });
+      else delegatorCandidatesByStake.set(address, [{ drepId, delegator }]);
     }
   }
 
-  if (shardStagingRows.length > 0) {
-    await withIngestionDbWrite(
-      prisma,
-      "delegation-sync.staging.createMany-shard",
-      () =>
-        delegationClient.stakeDelegationStaging.createMany({
-          data: shardStagingRows,
-        })
-    );
-  }
-
-  if (delegatorFetchResult.failed.length > 0) {
-    console.warn(
-      `[DRep Delegation Sync] Phase 1 fetch failures: ${delegatorFetchResult.failed.length}`
-    );
-  }
-
+  const registrations = registrationHistory(await prisma.drepLifecycleEvent.findMany({
+    where: {
+      drepId: { in: phase1DrepsTarget },
+      action: { in: ["registration", "deregistration"] },
+    },
+    select: { drepId: true, action: true, epochNo: true },
+  }));
   const allDelegatorsByStake = new Map<string, DelegatorCandidate>();
   const allStakeAddresses = new Set<string>();
-  const phase1CompleteForClears =
-    runFullAllDreps && delegatorFetchResult.failed.length === 0;
-
-  const duplicateConflictStats: {
-    total: number;
-    resolvedByHistory: number;
-    resolvedByEpoch: number;
-    resolvedByTieBreak: number;
-    sampleStakeAddresses: string[];
-  } = {
-    total: 0,
-    resolvedByHistory: 0,
-    resolvedByEpoch: 0,
-    resolvedByTieBreak: 0,
-    sampleStakeAddresses: [],
-  };
-
-  const conflictStakeAddresses: string[] = [];
-  for (const [stakeAddress, candidates] of delegatorCandidatesByStake.entries()) {
-    if (candidates.length <= 1) {
-      allStakeAddresses.add(stakeAddress);
-      allDelegatorsByStake.set(stakeAddress, candidates[0]!);
+  const conflicts: string[] = [];
+  let disagreements = 0;
+  for (const [address, candidates] of delegatorCandidatesByStake) {
+    const account = accounts.get(address);
+    // account_info cannot supply a delegation epoch. Never invent a candidate
+    // from its balance, or allow contradictory observations to change a stake.
+    if (account && (accountEvidence(account) !== "delegated" ||
+        !candidates.some(c => c.drepId === account.delegated_drep))) {
+      disagreements++;
       continue;
     }
-    duplicateConflictStats.total += 1;
-    if (duplicateConflictStats.sampleStakeAddresses.length < DELEGATION_CONFLICT_STAKE_SAMPLE_LIMIT) {
-      duplicateConflictStats.sampleStakeAddresses.push(stakeAddress);
+    if (candidates.some(c => c.drepId !== candidates[0]!.drepId)) {
+      conflicts.push(address);
+      continue;
     }
-    conflictStakeAddresses.push(stakeAddress);
-  }
-
-  let conflictHistoryByStake = new Map<string, KoiosAccountUpdateHistoryEntry[]>();
-  if (conflictStakeAddresses.length > 0) {
-    try {
-      conflictHistoryByStake =
-        await fetchAccountUpdateHistoryForStakes(conflictStakeAddresses);
-    } catch (error: any) {
-      console.warn(
-        `[Integrity] duplicate_stake_conflict_history_fetch_failed stakeCount=${conflictStakeAddresses.length} error=${error?.message ?? String(error)}`
-      );
-    }
-  }
-
-  for (const stakeAddress of conflictStakeAddresses) {
-    const candidates = delegatorCandidatesByStake.get(stakeAddress) ?? [];
-    if (candidates.length === 0) continue;
-
-    const historyWinner = resolveConflictWithHistory(
-      candidates,
-      conflictHistoryByStake.get(stakeAddress)
+    const latest = candidates.reduce((a, b) =>
+      (a.delegator.epoch_no ?? -1) >= (b.delegator.epoch_no ?? -1) ? a : b
     );
-
-    if (historyWinner) {
-      allStakeAddresses.add(stakeAddress);
-      allDelegatorsByStake.set(stakeAddress, historyWinner);
-      duplicateConflictStats.resolvedByHistory += 1;
+    if (candidates.some(c => c.delegator.epoch_no === latest.delegator.epoch_no &&
+        c.delegator.amount !== latest.delegator.amount)) {
+      disagreements++;
       continue;
     }
+    allDelegatorsByStake.set(address, latest);
+  }
 
-    const deterministic = chooseDeterministicCandidate(candidates);
-    allStakeAddresses.add(stakeAddress);
-    allDelegatorsByStake.set(stakeAddress, deterministic.winner);
-    if (deterministic.method === "epoch") {
-      duplicateConflictStats.resolvedByEpoch += 1;
+  const conflictHistory = await fetchAccountUpdateHistoryForStakes(conflicts);
+  for (const address of conflicts) {
+    const winner = resolveConflictWithHistory(
+      delegatorCandidatesByStake.get(address)!, conflictHistory.get(address)
+    );
+    if (winner && (!accounts.has(address) || accounts.get(address)?.delegated_drep === winner.drepId)) {
+      allDelegatorsByStake.set(address, winner);
     } else {
-      duplicateConflictStats.resolvedByTieBreak += 1;
+      disagreements++;
     }
   }
-
-  if (duplicateConflictStats.total > 0) {
-    console.warn(
-      `[Integrity] duplicate_stake_conflicts total=${duplicateConflictStats.total} resolvedByHistory=${duplicateConflictStats.resolvedByHistory} resolvedByEpoch=${duplicateConflictStats.resolvedByEpoch} resolvedByTieBreak=${duplicateConflictStats.resolvedByTieBreak} sampleStakes=${duplicateConflictStats.sampleStakeAddresses.join(",")}`
-    );
+  let excludedByLifecycle = 0;
+  for (const [address, candidate] of allDelegatorsByStake) {
+    if (conflictsWithRegistration(registrations.get(candidate.drepId), candidate.delegator.epoch_no)) {
+      allDelegatorsByStake.delete(address);
+      excludedByLifecycle++;
+      continue;
+    }
+    allStakeAddresses.add(address);
   }
-
-  const strippedBuiltInDelegation = stripCardanoAlwaysDelegationTargetsFromTrackedDelegators(
-    allDelegatorsByStake,
-    stakesWithUndelegatedAccountInfo,
-    allStakeAddresses
-  );
-  if (strippedBuiltInDelegation > 0) {
-    console.log(
-      `[DRep Delegation Sync] Excluded ${strippedBuiltInDelegation} stake(s) delegated to built-in always-abstain/no-confidence (not tracked in this job)`
-    );
+  if (excludedByLifecycle) {
+    console.log(`[DRep Delegation Sync] Ignored ${excludedByLifecycle} listings outside the current registration`);
   }
-
-  for (const s of stakesWithUndelegatedAccountInfo) {
-    allStakeAddresses.add(s);
-  }
-
-  const failed = delegatorFetchResult.failed.map((f) => ({
-    drepId: f.id,
-    error: f.error,
-  }));
-  const maxFetchFailures = Math.min(
-    DREP_DELEGATION_MAX_FETCH_FAILURES,
-    Math.max(1, phase1DrepsTarget.length)
-  );
-  const shouldFailClosed = failed.length > maxFetchFailures;
-  if (failed.length > 0) {
-    const failureSummary = JSON.stringify({
-      type: "phase1-fetch-failures",
-      failedCount: failed.length,
-      maxAllowedFailures: maxFetchFailures,
-      failClosed: shouldFailClosed,
-      drepIds: failed.slice(0, 20).map((entry) => entry.drepId),
+  // Include the sweep in the existing-state lookup, but never treat its size
+  // as DRep coverage. Even a conflicted list entry vetoes an undelegation.
+  for (const address of accounts.keys()) allStakeAddresses.add(address);
+  const allStakeAddressArray = Array.from(allStakeAddresses);
+  const existingStateMap = new Map<
+    string,
+    {
+      stakeAddress: string;
+      drepId: string | null;
+      amount: bigint | null;
+      delegatedEpoch: number | null;
+    }
+  >();
+  // Coverage measures raw list membership even when we decline to apply a
+  // listing. Do not enqueue excluded listings for initial history backfill.
+  const lookupAddresses = runFullAllDreps
+    ? Array.from(new Set([...delegatorCandidatesByStake.keys(), ...accounts.keys()]))
+    : allStakeAddressArray;
+  const existingStateChunks = chunkArray(lookupAddresses, 5000);
+  for (const chunk of existingStateChunks) {
+    const existingStates: Array<{
+      stakeAddress: string;
+      drepId: string | null;
+      amount: bigint | null;
+      delegatedEpoch: number | null;
+    }> = await delegationClient.stakeDelegationState.findMany({
+      where: { stakeAddress: { in: chunk } },
+      select: {
+        stakeAddress: true,
+        drepId: true,
+        amount: true,
+        delegatedEpoch: true,
+      },
     });
-    await withIngestionDbWrite(
-      prisma,
-      "delegation-sync.full-scan-window.syncStatus.upsert-phase1-failures",
-      () =>
-        (prisma as any).syncStatus.upsert({
-          where: { jobName: DELEGATION_FULL_SCAN_WINDOW_JOB_NAME },
-          create: {
-            jobName: DELEGATION_FULL_SCAN_WINDOW_JOB_NAME,
-            displayName: "DRep Delegation Full Scan Window",
-            isRunning: false,
-            completedAt: new Date(),
-            lastResult: shouldFailClosed ? "error" : "success",
-            itemsProcessed: allDelegatorsByStake.size,
-            errorMessage: failureSummary,
-          },
-          update: {
-            isRunning: false,
-            completedAt: new Date(),
-            lastResult: shouldFailClosed ? "error" : "success",
-            itemsProcessed: allDelegatorsByStake.size,
-            errorMessage: failureSummary,
-          },
-        })
-    );
-    if (shouldFailClosed) {
-      await withIngestionDbWrite(prisma, "delegation-sync.staging.delete-run-phase1-fail", () =>
-        delegationClient.stakeDelegationStaging.deleteMany({
-          where: { runId: syncRunId },
-        })
-      );
-      const result = {
-        currentEpoch,
-        lastProcessedEpoch,
-        maxDelegationEpoch: lastProcessedEpoch,
-        drepsProcessed: delegatorFetchResult.successful.length,
-        delegatorsProcessed: allDelegatorsByStake.size,
-        statesUpdated: 0,
-        changesInserted: 0,
-        failed,
-      };
-      logIntegrityEvent({
-        stream: "delegation",
-        unit: "drep-delegation-sync",
-        outcome: "failed",
-        lagSeconds: Math.floor((Date.now() - startedAtMs) / 1000),
-        partialFailures: failed.length,
-      });
-      return result;
+    for (const row of existingStates) {
+      existingStateMap.set(row.stakeAddress, row);
     }
-    console.warn(
-      `[DRep Delegation Sync] Continuing with partial data: failures=${failed.length} maxAllowedFailures=${maxFetchFailures}`
-    );
+  }
+
+  // A sharded scan cannot see every possible competing DRep. Cross-check
+  // moves and reactivations only, reusing account data already fetched above.
+  const verify = new Set<string>();
+  for (const [address, candidate] of allDelegatorsByStake) {
+    const old = existingStateMap.get(address);
+    if (old && old.drepId !== candidate.drepId && !accounts.has(address)) {
+      verify.add(address);
+    }
+  }
+  await collectAccountEvidence(verify);
+  for (const address of verify) {
+    const account = accounts.get(address)!;
+    if (accountEvidence(account) !== "delegated" ||
+        account.delegated_drep !== allDelegatorsByStake.get(address)!.drepId) {
+      allDelegatorsByStake.delete(address);
+      disagreements++;
+    }
+  }
+  if (disagreements) {
+    console.warn(`[Integrity] delegation_observations_deferred count=${disagreements}`);
   }
 
   console.log(
@@ -1329,7 +1000,6 @@ export async function syncDrepDelegationChanges(
     { drepId: string; epochNo: number | null }
   >();
 
-  const allStakeAddressArray = Array.from(allStakeAddresses);
   const existingStakeAddressSet = new Set<string>();
   const existingStakeAddressChunks = chunkArray(allStakeAddressArray, 5000);
   for (const chunk of existingStakeAddressChunks) {
@@ -1382,7 +1052,7 @@ export async function syncDrepDelegationChanges(
     console.log(
       `[DRep Delegation Sync] FORCE backfill complete: changesInserted=${backfill.changesInserted}`
     );
-  } else if (shouldBackfill && existingStakeAddressSet.size === 0) {
+  } else if (shouldBackfill && !hasBackfillCheckpoint) {
     console.log(
       `[DRep Delegation Sync] Initial backfill: fetching history for all ${allStakeAddressArray.length} stake addresses...`
     );
@@ -1447,36 +1117,6 @@ export async function syncDrepDelegationChanges(
   // ============================================================
   console.log(`[DRep Delegation Sync] Phase 3: Processing delegator state updates...`);
 
-  const existingStateMap = new Map<
-    string,
-    {
-      stakeAddress: string;
-      drepId: string | null;
-      amount: bigint | null;
-      delegatedEpoch: number | null;
-    }
-  >();
-  const existingStateChunks = chunkArray(allStakeAddressArray, 5000);
-  for (const chunk of existingStateChunks) {
-    const existingStates: Array<{
-      stakeAddress: string;
-      drepId: string | null;
-      amount: bigint | null;
-      delegatedEpoch: number | null;
-    }> = await delegationClient.stakeDelegationState.findMany({
-      where: { stakeAddress: { in: chunk } },
-      select: {
-        stakeAddress: true,
-        drepId: true,
-        amount: true,
-        delegatedEpoch: true,
-      },
-    });
-    for (const row of existingStates) {
-      existingStateMap.set(row.stakeAddress, row);
-    }
-  }
-
   const toCreate: Array<{
     stakeAddress: string;
     drepId: string;
@@ -1489,29 +1129,20 @@ export async function syncDrepDelegationChanges(
     amount: bigint;
     delegatedEpoch: number | null;
   }> = [];
-  const toClear: string[] = [];
-  const changeLog: Array<{
-    stakeAddress: string;
-    fromDrepId: string;      // "" = no previous DRep (sentinel)
-    toDrepId: string;
-    delegatedEpoch: number;  // -1 = unknown epoch (sentinel)
-  }> = [];
+  const toClear: Array<{ stakeAddress: string; drepId: string }> = [];
+  const changesByStake = new Map<string, Prisma.StakeDelegationChangeCreateManyInput>();
 
   let maxDelegationEpoch = lastProcessedEpoch;
 
   for (const [stakeAddress, { drepId, delegator }] of allDelegatorsByStake) {
     const epochNo =
       typeof delegator.epoch_no === "number" ? delegator.epoch_no : null;
-    const normalizedEpoch = epochNo ?? Math.max(0, currentEpoch - 1);
-    const delegatedEpoch = epochNo ?? normalizedEpoch;
-
-    if (normalizedEpoch > maxDelegationEpoch) {
-      maxDelegationEpoch = normalizedEpoch;
-    }
+    if (epochNo !== null) maxDelegationEpoch = Math.max(maxDelegationEpoch, epochNo);
 
     const amount = BigInt(delegator.amount);
     const currentState = existingStateMap.get(stakeAddress);
     const stateChanged = !currentState || currentState.drepId !== drepId;
+    const delegatedEpoch = epochNo ?? (stateChanged ? null : currentState?.delegatedEpoch ?? null);
     const stateNeedsUpdate =
       !currentState ||
       currentState.drepId !== drepId ||
@@ -1524,7 +1155,7 @@ export async function syncDrepDelegationChanges(
       backfilledStakeAddresses.has(stakeAddress);
 
     if (stateChanged && !historyMatchesCurrent) {
-      changeLog.push({
+      changesByStake.set(stakeAddress, {
         stakeAddress,
         fromDrepId: currentState?.drepId ?? "",  // Sentinel for no previous DRep
         toDrepId: drepId,
@@ -1541,147 +1172,60 @@ export async function syncDrepDelegationChanges(
     }
   }
 
-  for (const stakeAddress of allStakeAddresses) {
-    if (allDelegatorsByStake.has(stakeAddress)) continue;
-    const currentState = existingStateMap.get(stakeAddress);
-    if (!currentState?.drepId) continue;
-    toClear.push(stakeAddress);
-    changeLog.push({
-      stakeAddress,
-      fromDrepId: currentState.drepId ?? "",
-      toDrepId: "",
-      delegatedEpoch: -1,
-    });
-  }
-
-  // Reconcile stale states only when we have a complete all-DRep snapshot.
-  // If there are fetch failures, skip this destructive step to avoid false clears.
-  if (failed.length === 0 && phase1CompleteForClears) {
-    const activeDelegationStateCount = await delegationClient.stakeDelegationState.count({
+  let clearsBlocked = false;
+  if (runFullAllDreps) {
+    const active = await delegationClient.stakeDelegationState.count({
       where: { drepId: { not: null } },
     });
-
-    let cursorStake: string | undefined;
-    while (true) {
-      const activeBatch: Array<{ stakeAddress: string }> =
-        await delegationClient.stakeDelegationState.findMany({
-          where: { drepId: { not: null } },
-          select: { stakeAddress: true },
-          orderBy: { stakeAddress: "asc" },
-          take: STALE_DELEGATION_STATE_PAGE_SIZE,
-          ...(cursorStake
-            ? { skip: 1, cursor: { stakeAddress: cursorStake } }
-            : {}),
-        });
-      if (activeBatch.length === 0) {
-        break;
+    const scanned = new Set(drepIds);
+    let covered = 0;
+    for (const [stakeAddress, state] of existingStateMap) {
+      if (!state.drepId) continue;
+      if (delegatorCandidatesByStake.has(stakeAddress)) {
+        covered++;
+        continue;
       }
-      for (const row of activeBatch) {
-        if (!allStakeAddresses.has(row.stakeAddress)) {
-          toClear.push(row.stakeAddress);
-        }
+      const account = accounts.get(stakeAddress);
+      if (!account || !scanned.has(state.drepId)) continue;
+      if (corroboratesExit(account, state.delegatedEpoch, registrations.get(state.drepId))) {
+        toClear.push({ stakeAddress, drepId: state.drepId });
       }
-      if (activeBatch.length < STALE_DELEGATION_STATE_PAGE_SIZE) {
-        break;
-      }
-      cursorStake = activeBatch[activeBatch.length - 1]!.stakeAddress;
     }
 
-    if (toClear.length > 0) {
-      const clearGuardStatus = await (prisma as any).syncStatus.findUnique({
+    // Never promote a suspicious snapshot by repeating it. Matching counts
+    // say nothing about which accounts disappeared or why.
+    const report = assessDelegationCoverage(active, covered, toClear.length);
+    clearsBlocked = report.reasons.length > 0;
+    const guardStatus = {
+      isRunning: false, completedAt: new Date(),
+      lastResult: clearsBlocked ? "error" : "success",
+      itemsProcessed: toClear.length,
+      errorMessage: clearsBlocked ? JSON.stringify(report) : null,
+    };
+    await withIngestionDbWrite(prisma, "delegation-sync.clear-guard", () =>
+      prisma.syncStatus.upsert({
         where: { jobName: DELEGATION_CLEAR_GUARD_JOB_NAME },
-      });
-      const priorCheckpoint = parseClearGuardCheckpoint(
-        clearGuardStatus?.errorMessage
-      );
-      const clearGuard = evaluateClearGuard({
-        activeDelegationStateCount,
-        snapshotStakeCount: allStakeAddresses.size,
-        toClearCount: toClear.length,
-        phase1DelegatorRows,
-        priorCheckpoint,
-      });
-
-      if (!clearGuard.allowClear) {
-        toClear.length = 0;
-        await withIngestionDbWrite(
-          prisma,
-          "delegation-sync.clear-guard.syncStatus.upsert-blocked",
-          () =>
-            (prisma as any).syncStatus.upsert({
-              where: { jobName: DELEGATION_CLEAR_GUARD_JOB_NAME },
-              create: {
-                jobName: DELEGATION_CLEAR_GUARD_JOB_NAME,
-                displayName: "DRep Delegation Clear Guard",
-                isRunning: false,
-                completedAt: new Date(),
-                lastResult: "error",
-                itemsProcessed: clearGuard.checkpoint.toClearCount,
-                errorMessage: JSON.stringify(clearGuard.checkpoint),
-              },
-              update: {
-                isRunning: false,
-                completedAt: new Date(),
-                lastResult: "error",
-                itemsProcessed: clearGuard.checkpoint.toClearCount,
-                errorMessage: JSON.stringify(clearGuard.checkpoint),
-              },
-            })
-        );
-        console.warn(
-          `[Integrity] delegation_clear_guard_blocked reasons=${clearGuard.reasons.join(",")} activeStates=${clearGuard.checkpoint.activeDelegationStateCount} snapshotStakes=${clearGuard.checkpoint.snapshotStakeCount} toClear=${clearGuard.checkpoint.toClearCount} coverageRatio=${clearGuard.checkpoint.coverageRatio.toFixed(4)}`
-        );
-      } else {
-        await withIngestionDbWrite(
-          prisma,
-          "delegation-sync.clear-guard.syncStatus.upsert-allowed",
-          () =>
-            (prisma as any).syncStatus.upsert({
-              where: { jobName: DELEGATION_CLEAR_GUARD_JOB_NAME },
-              create: {
-                jobName: DELEGATION_CLEAR_GUARD_JOB_NAME,
-                displayName: "DRep Delegation Clear Guard",
-                isRunning: false,
-                completedAt: new Date(),
-                lastResult: "success",
-                itemsProcessed: toClear.length,
-                errorMessage: null,
-              },
-              update: {
-                isRunning: false,
-                completedAt: new Date(),
-                lastResult: "success",
-                itemsProcessed: toClear.length,
-                errorMessage: null,
-              },
-            })
-        );
-        if (clearGuard.confirmedBySecondRun) {
-          console.warn(
-            `[Integrity] delegation_clear_guard_confirmed_second_run activeStates=${clearGuard.checkpoint.activeDelegationStateCount} snapshotStakes=${clearGuard.checkpoint.snapshotStakeCount} toClear=${clearGuard.checkpoint.toClearCount}`
-          );
-        }
-      }
-    }
-  } else {
-    console.warn(
-      `[DRep Delegation Sync] Skipping stale-state reconciliation due to fetch failures=${failed.length}`
+        create: { jobName: DELEGATION_CLEAR_GUARD_JOB_NAME,
+          displayName: "DRep Delegation Clear Guard", ...guardStatus },
+        update: guardStatus,
+      })
     );
+    if (clearsBlocked) {
+      console.warn(`[Integrity] delegation_clear_guard_blocked ${JSON.stringify(report)}`);
+      toClear.length = 0;
+    }
   }
 
-  // In-memory dedupe only. DB-level duplicates are skipped via createMany + skipDuplicates
-  // (unique on stakeAddress, fromDrepId, toDrepId, delegatedEpoch).
-  const changeLogToInsert =
-    changeLog.length > 0
-      ? Array.from(
-          new Map(changeLog.map((entry) => [delegationChangeKey(entry), entry])).values()
-        )
-      : [];
+  for (const { stakeAddress, drepId } of toClear) {
+    changesByStake.set(stakeAddress, {
+      stakeAddress, fromDrepId: drepId, toDrepId: "", delegatedEpoch: -1,
+    });
+  }
 
   const drepIdsForStakeStateFk = new Set<string>();
   for (const r of toCreate) drepIdsForStakeStateFk.add(r.drepId);
   for (const r of toUpdate) drepIdsForStakeStateFk.add(r.drepId);
-  for (const c of changeLogToInsert) {
+  for (const c of changesByStake.values()) {
     if (c.fromDrepId?.trim()) drepIdsForStakeStateFk.add(c.fromDrepId);
     if (c.toDrepId?.trim()) drepIdsForStakeStateFk.add(c.toDrepId);
   }
@@ -1694,288 +1238,58 @@ export async function syncDrepDelegationChanges(
     }
   }
 
-  // Initialize or load Phase 3 checkpoint
-  const syncStatusClient = delegationClient as Prisma.TransactionClient & { syncStatus: any };
-  const transactionClient = prisma as Prisma.TransactionClient & {
-    $transaction?: (args: any) => Promise<any>;
-  };
-  let checkpoint: Phase3Checkpoint = {
-    epoch: currentEpoch,
-    createsComplete: false,
-    updateChunkIndex: 0,
-    changesChunkIndex: 0,
-  };
-
-  const cpPhase3 = await delegationClient.delegationSyncCheckpoint.findUnique({
-    where: { id: "default" },
-  });
-  let phase3Raw: string | null | undefined = cpPhase3?.phase3CheckpointJson;
-  if (!phase3Raw) {
-    const legacyPhase3Status = await syncStatusClient.syncStatus.findUnique({
-      where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
-      select: { backfillCursor: true },
-    });
-    phase3Raw = legacyPhase3Status?.backfillCursor ?? null;
-  }
-  if (phase3Raw) {
-    try {
-      const savedCheckpoint = JSON.parse(phase3Raw) as Phase3Checkpoint;
-      if (savedCheckpoint.epoch === currentEpoch) {
-        checkpoint = savedCheckpoint;
-        console.log(
-          `[DRep Delegation Sync] Resuming Phase 3 from checkpoint: creates=${checkpoint.createsComplete}, updateChunk=${checkpoint.updateChunkIndex}, changesChunk=${checkpoint.changesChunkIndex}`
-        );
-      }
-    } catch {
-      // Invalid checkpoint, start fresh
-    }
-  }
-
-  await withIngestionDbWrite(prisma, "delegation-sync.phase3.checkpoint-init", () =>
-    delegationClient.delegationSyncCheckpoint.update({
-      where: { id: "default" },
-      data: { phase3CheckpointJson: JSON.stringify(checkpoint) },
-    })
-  );
-
-  await withIngestionDbWrite(prisma, "delegation-sync.phase3.syncStatus.upsert", () =>
-    syncStatusClient.syncStatus.upsert({
-      where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
-      create: {
-        jobName: DREP_DELEGATION_PHASE3_JOB_NAME,
-        displayName: "DRep Delegation Phase 3",
-        backfillCursor: JSON.stringify(checkpoint),
-      },
-      update: {},
-    })
-  );
-
-  const buildCheckpointData = (updates: Partial<Phase3Checkpoint>) => {
-    const next = { ...checkpoint, ...updates };
-    return {
-      next,
-      delegationCheckpoint: { phase3CheckpointJson: JSON.stringify(next) },
-      syncData: { backfillCursor: JSON.stringify(next) },
-    };
-  };
-
-  // Batch create new states (with checkpoint).
-  // prisma.$transaction batches: retries apply at transaction boundary / job rerun, not per-statement (ingestion DB resilience plan).
-  if (toCreate.length > 0 && !checkpoint.createsComplete) {
-    const { next, delegationCheckpoint, syncData } = buildCheckpointData({
-      createsComplete: true,
-    });
-    if (transactionClient.$transaction) {
-      await transactionClient.$transaction([
-        delegationClient.stakeDelegationState.createMany({
-          data: toCreate,
-          skipDuplicates: true,
-        }),
-        delegationClient.delegationSyncCheckpoint.update({
-          where: { id: "default" },
-          data: delegationCheckpoint,
-        }),
-        syncStatusClient.syncStatus.update({
-          where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
-          data: syncData,
-        }),
-      ]);
-    } else {
-      await withIngestionDbWrite(
-        prisma,
-        "delegation-sync.phase3.stakeDelegationState.createMany",
-        () =>
-          delegationClient.stakeDelegationState.createMany({
-            data: toCreate,
-            skipDuplicates: true,
-          })
-      );
-      await withIngestionDbWrite(
-        prisma,
-        "delegation-sync.phase3.checkpoint-after-create",
-        () =>
-          delegationClient.delegationSyncCheckpoint.update({
-            where: { id: "default" },
-            data: delegationCheckpoint,
-          })
-      );
-      await withIngestionDbWrite(
-        prisma,
-        "delegation-sync.phase3.syncStatus.update-after-create",
-        () =>
-          syncStatusClient.syncStatus.update({
-            where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
-            data: syncData,
-          })
-      );
-    }
-    checkpoint = next;
-  }
-
-  // Batch update existing states (with per-chunk checkpoint)
-  if (toUpdate.length > 0) {
-    const updateChunkSize = getBoundedIntEnv(
-      "DELEGATION_PHASE3_UPDATE_CHUNK_SIZE",
-      100,
-      20,
-      1000
-    );
-    const startChunkIndex = checkpoint.updateChunkIndex;
-    for (let i = startChunkIndex * updateChunkSize; i < toUpdate.length; i += updateChunkSize) {
-      const chunkIndex = Math.floor(i / updateChunkSize);
-      const chunk = toUpdate.slice(i, i + updateChunkSize);
-      const { next, delegationCheckpoint, syncData } = buildCheckpointData({
-        updateChunkIndex: chunkIndex + 1,
-      });
-      await updateStakeDelegationStateBatch(delegationClient, chunk);
-      await withIngestionDbWrite(
-        prisma,
-        "delegation-sync.phase3.checkpoint-after-state-batch",
-        () =>
-          delegationClient.delegationSyncCheckpoint.update({
-            where: { id: "default" },
-            data: delegationCheckpoint,
-          })
-      );
-      await withIngestionDbWrite(
-        prisma,
-        "delegation-sync.phase3.syncStatus.update-after-state-batch",
-        () =>
-          syncStatusClient.syncStatus.update({
-            where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
-            data: syncData,
-          })
-      );
-      checkpoint = next;
-    }
-  }
-
-  if (toClear.length > 0) {
-    const clearChunkSize = getBoundedIntEnv(
-      "DELEGATION_PHASE3_CLEAR_CHUNK_SIZE",
-      500,
-      50,
-      5000
-    );
-    for (let i = 0; i < toClear.length; i += clearChunkSize) {
-      const chunk = toClear.slice(i, i + clearChunkSize);
-      await withIngestionDbWrite(
-        prisma,
-        "delegation-sync.stakeDelegationState.updateMany-clear",
-        () =>
-          delegationClient.stakeDelegationState.updateMany({
-            where: {
-              stakeAddress: { in: chunk },
-              drepId: { not: null },
-            },
-            data: {
-              drepId: null,
-              amount: null,
-              delegatedEpoch: null,
-            },
-          })
-      );
-    }
-  }
-
-  // Batch insert change log entries (with per-chunk checkpoint).
-  // prisma.$transaction batches: retries at transaction boundary / job rerun (ingestion DB resilience plan).
+  // Each batch commits its state and corresponding history together. Recompute
+  // differences on retry: offsets into a newly fetched snapshot are unsafe.
   let phase3ChangeRowsInserted = 0;
-  if (changeLogToInsert.length > 0) {
-    const changesChunkSize = 1000;
-    const startChunkIndex = checkpoint.changesChunkIndex;
-    for (let i = startChunkIndex * changesChunkSize; i < changeLogToInsert.length; i += changesChunkSize) {
-      const chunkIndex = Math.floor(i / changesChunkSize);
-      const chunk = changeLogToInsert.slice(i, i + changesChunkSize);
-      const changeData = chunk.map((c) => ({
-        stakeAddress: c.stakeAddress,
-        fromDrepId: c.fromDrepId,
-        toDrepId: c.toDrepId,
-        delegatedEpoch: c.delegatedEpoch,
-      }));
-      const { next, delegationCheckpoint, syncData } = buildCheckpointData({
-        changesChunkIndex: chunkIndex + 1,
-      });
-      if (transactionClient.$transaction) {
-        const [createResult] = await transactionClient.$transaction([
-          delegationClient.stakeDelegationChange.createMany({
-            data: changeData,
-            skipDuplicates: true,
-          }),
-          delegationClient.delegationSyncCheckpoint.update({
-            where: { id: "default" },
-            data: delegationCheckpoint,
-          }),
-          syncStatusClient.syncStatus.update({
-            where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
-            data: syncData,
-          }),
-        ]);
-        phase3ChangeRowsInserted += batchPayloadCount(createResult);
-      } else {
-        const createResult = await withIngestionDbWrite(
-          prisma,
-          "delegation-sync.phase3.stakeDelegationChange.createMany",
-          () =>
-            delegationClient.stakeDelegationChange.createMany({
-              data: changeData,
-              skipDuplicates: true,
-            })
-        );
-        phase3ChangeRowsInserted += batchPayloadCount(createResult);
-        await withIngestionDbWrite(
-          prisma,
-          "delegation-sync.phase3.checkpoint-after-changes",
-          () =>
-            delegationClient.delegationSyncCheckpoint.update({
-              where: { id: "default" },
-              data: delegationCheckpoint,
-            })
-        );
-        await withIngestionDbWrite(
-          prisma,
-          "delegation-sync.phase3.syncStatus.update-after-changes",
-          () =>
-            syncStatusClient.syncStatus.update({
-              where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
-              data: syncData,
-            })
-        );
+  const client = prisma as Prisma.TransactionClient & {
+    $transaction?: (fn: (tx: Prisma.TransactionClient) => Promise<number>) => Promise<number>;
+  };
+  async function applyBatch(
+    rows: Array<{ stakeAddress: string }>,
+    write: (tx: Prisma.TransactionClient) => Promise<number>
+  ) {
+    const changes = rows.flatMap(row => changesByStake.get(row.stakeAddress) ?? []);
+    const commit = async (tx: Prisma.TransactionClient) => {
+      if (await write(tx) !== rows.length) {
+        throw new Error("Delegation state changed during sync; retry with fresh data");
       }
-      checkpoint = next;
-    }
+      if (!changes.length) return 0;
+      return batchPayloadCount(await tx.stakeDelegationChange.createMany({
+        data: changes, skipDuplicates: true,
+      }));
+    };
+    phase3ChangeRowsInserted += await withIngestionDbWrite(prisma, "delegation-sync.apply-batch",
+      () => client.$transaction ? client.$transaction(commit) : commit(prisma)
+    );
   }
 
-  // Clear checkpoint on successful completion
-  await withIngestionDbWrite(prisma, "delegation-sync.phase3.checkpoint-clear", () =>
-    delegationClient.delegationSyncCheckpoint.update({
-      where: { id: "default" },
-      data: { phase3CheckpointJson: null },
-    })
-  );
-  await withIngestionDbWrite(prisma, "delegation-sync.phase3.syncStatus.clear-checkpoint", () =>
-    syncStatusClient.syncStatus.update({
-      where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
-      data: { backfillCursor: null, backfillCompletedAt: new Date() },
-    })
-  );
-
-  await withIngestionDbWrite(prisma, "delegation-sync.staging.delete-run", () =>
-    delegationClient.stakeDelegationStaging.deleteMany({
-      where: { runId: syncRunId },
-    })
-  );
+  for (const batch of chunkArray(toCreate, 1000)) {
+    await applyBatch(batch, async tx => batchPayloadCount(
+      await tx.stakeDelegationState.createMany({ data: batch, skipDuplicates: true })
+    ));
+  }
+  const updateSize = getBoundedIntEnv("DELEGATION_PHASE3_UPDATE_CHUNK_SIZE", 100, 20, 1000);
+  for (const batch of chunkArray(toUpdate, updateSize)) {
+    await applyBatch(batch, tx => updateStakeDelegationStateBatch(tx,
+      batch.map(row => ({ ...row, previousDrep: existingStateMap.get(row.stakeAddress)!.drepId }))
+    ));
+  }
+  const clearSize = getBoundedIntEnv("DELEGATION_PHASE3_CLEAR_CHUNK_SIZE", 500, 50, 5000);
+  for (const batch of chunkArray(toClear, clearSize)) {
+    await applyBatch(batch, async tx => batchPayloadCount(
+      await tx.stakeDelegationState.updateMany({
+        where: { OR: batch },
+        data: { drepId: null, amount: null, delegatedEpoch: null },
+      })
+    ));
+  }
 
   const touchedDrepIds = new Set<string>();
   for (const row of toCreate) touchedDrepIds.add(row.drepId);
   for (const row of toUpdate) touchedDrepIds.add(row.drepId);
-  for (const sa of toClear) {
-    const prev = existingStateMap.get(sa);
-    if (prev?.drepId) touchedDrepIds.add(prev.drepId);
-  }
-  for (const c of changeLogToInsert) {
-    if (c.fromDrepId?.trim()) touchedDrepIds.add(c.fromDrepId);
-    if (c.toDrepId?.trim()) touchedDrepIds.add(c.toDrepId);
+  for (const c of changesByStake.values()) {
+    if (c.fromDrepId) touchedDrepIds.add(c.fromDrepId);
+    if (c.toDrepId) touchedDrepIds.add(c.toDrepId);
   }
 
   const refreshResult =
@@ -1992,11 +1306,34 @@ export async function syncDrepDelegationChanges(
   }
 
   console.log(
-    `[DRep Delegation Sync] Phase 3 complete: created=${toCreate.length}, updated=${toUpdate.length}, cleared=${toClear.length}, changesInserted=${phase3ChangeRowsInserted} changesCandidates=${changeLogToInsert.length}`
+    `[DRep Delegation Sync] Phase 3 complete: created=${toCreate.length}, updated=${toUpdate.length}, cleared=${toClear.length}, changesInserted=${phase3ChangeRowsInserted} changesCandidates=${changesByStake.size}`
+  );
+
+  // Advance the sweep only after all state, history and count writes succeeded.
+  const completedAt = new Date();
+  await withIngestionDbWrite(prisma, "delegation-sync.phase3.complete", () =>
+    prisma.syncStatus.upsert({
+      where: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME },
+      create: { jobName: DREP_DELEGATION_PHASE3_JOB_NAME,
+        displayName: "DRep Delegation Phase 3", backfillCompletedAt: completedAt },
+      update: { backfillCursor: null, backfillCompletedAt: completedAt },
+    })
+  );
+  await withIngestionDbWrite(prisma, "delegation-sync.checkpoint.complete", () =>
+    prisma.delegationSyncCheckpoint.update({
+      where: { id: "default" },
+      data: {
+        phase3CheckpointJson: null,
+        accountInfoStakeCursor: nextAcctCursor,
+        ...(runFullAllDreps ? { lastFullAllDrepsScanAt: completedAt } : {
+          drepShardIndex: ((checkpointRow?.drepShardIndex ?? 0) + 1) % DREP_DELEGATION_SHARD_COUNT,
+        }),
+      },
+    })
   );
 
   // Update sync state
-  if (failed.length === 0 && maxDelegationEpoch >= lastProcessedEpoch) {
+  if (maxDelegationEpoch > lastProcessedEpoch) {
     await withIngestionDbWrite(
       prisma,
       "delegation-sync.stakeDelegationSyncState.update-lastProcessedEpoch",
@@ -2008,33 +1345,24 @@ export async function syncDrepDelegationChanges(
     );
   }
 
-  await withIngestionDbWrite(
-    prisma,
-    "delegation-sync.full-scan-window.syncStatus.upsert-success",
-    () =>
-      (prisma as any).syncStatus.upsert({
-        where: { jobName: DELEGATION_FULL_SCAN_WINDOW_JOB_NAME },
-        create: {
-          jobName: DELEGATION_FULL_SCAN_WINDOW_JOB_NAME,
-          displayName: "DRep Delegation Full Scan Window",
-          isRunning: false,
-          completedAt: new Date(),
-          lastResult: "success",
-          itemsProcessed: allDelegatorsByStake.size,
-          errorMessage: null,
-        },
-        update: {
-          isRunning: false,
-          completedAt: new Date(),
-          lastResult: "success",
-          itemsProcessed: allDelegatorsByStake.size,
-          errorMessage: null,
-        },
-      })
+  const status = {
+    isRunning: false, completedAt,
+    lastResult: clearsBlocked || disagreements ? "partial" : "success",
+    itemsProcessed: allDelegatorsByStake.size,
+    errorMessage: clearsBlocked || disagreements
+      ? JSON.stringify({ clearsBlocked, deferredConflicts: disagreements }) : null,
+  };
+  await withIngestionDbWrite(prisma, "delegation-sync.full-scan-window.complete", () =>
+    prisma.syncStatus.upsert({
+      where: { jobName: DELEGATION_FULL_SCAN_WINDOW_JOB_NAME },
+      create: { jobName: DELEGATION_FULL_SCAN_WINDOW_JOB_NAME,
+        displayName: "DRep Delegation Full Scan Window", ...status },
+      update: status,
+    })
   );
 
   console.log(
-    `[DRep Delegation Sync] metrics phase1Dreps=${drepIds.length} phase1Rows=${phase1DelegatorRows} uniqueStakes=${allStakeAddresses.size} duplicateStakeConflicts=${duplicateConflictStats.total} newStakes=${newStakeAddresses.length} creates=${toCreate.length} updates=${toUpdate.length} cleared=${toClear.length} changesCandidate=${changeLog.length} changesInserted=${phase3ChangeRowsInserted} fetchFailures=${failed.length}`
+    `[DRep Delegation Sync] metrics phase1Dreps=${phase1DrepsTarget.length} phase1Rows=${phase1DelegatorRows} uniqueStakes=${allStakeAddresses.size} duplicateStakeConflicts=${conflicts.length} deferred=${disagreements} newStakes=${newStakeAddresses.length} creates=${toCreate.length} updates=${toUpdate.length} cleared=${toClear.length} changesCandidate=${changesByStake.size} changesInserted=${phase3ChangeRowsInserted} fetchFailures=${failed.length}`
   );
 
   const result = {
@@ -2045,12 +1373,14 @@ export async function syncDrepDelegationChanges(
     delegatorsProcessed: allDelegatorsByStake.size,
     statesUpdated: toCreate.length + toUpdate.length + toClear.length,
     changesInserted: phase3ChangeRowsInserted,
+    ...(clearsBlocked && { clearsBlocked: true }),
+    ...(disagreements && { deferredConflicts: disagreements }),
     failed,
   };
   logIntegrityEvent({
     stream: "delegation",
     unit: "drep-delegation-sync",
-    outcome: failed.length > 0 ? "partial" : "success",
+    outcome: clearsBlocked || disagreements ? "partial" : "success",
     lagSeconds: Math.floor((Date.now() - startedAtMs) / 1000),
     partialFailures: failed.length,
   });

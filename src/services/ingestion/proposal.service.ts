@@ -21,7 +21,7 @@ import { getKoiosCurrentEpoch } from "./sync-utils";
 import {
   extractProposalMetadata,
   fetchLinkedSurveyDetails,
-  hasMissingProposalInfoFields,
+  proposalTextUpdates,
 } from "./proposalMetadata.service";
 import {
   deriveProposalStatus,
@@ -343,6 +343,9 @@ export async function ingestProposalData(
             title: true,
             description: true,
             rationale: true,
+            metadata: true,
+            linkedSurveyTxId: true,
+            surveyDetails: true,
             status: true,
           },
         })
@@ -355,41 +358,34 @@ export async function ingestProposalData(
       deferStatusFinalization
     );
 
-    const shouldBackfillMissingMetadataFields =
-      !!existingProposal &&
-      existingProposal.status === ProposalStatus.ACTIVE &&
-      hasMissingProposalInfoFields(existingProposal);
-
-  // 5. Extract metadata (from meta_json or fetch from meta_url)
-    const { title, description, rationale, metadata } =
-      await extractProposalMetadata(koiosProposal, {
-        preferMetaUrlForMissingFields: shouldBackfillMissingMetadataFields,
-        retryMetaUrlFetch: shouldBackfillMissingMetadataFields,
-      });
+    // 5. Repair from verified content in the same upsert as the status update.
+    const info = await extractProposalMetadata(koiosProposal, existingProposal);
+    const { title, description, rationale, metadata } = info;
     const surveyLink = parseGovernanceSurveyLink(metadata);
-    const linkedSurveyDetails = surveyLink.surveyTxId
+    const surveyTxId = surveyLink.surveyTxId && /^[a-f0-9]{64}$/i.test(surveyLink.surveyTxId)
+      ? surveyLink.surveyTxId : null;
+    const sameSurvey = surveyTxId === existingProposal?.linkedSurveyTxId;
+    const canSaveLink = surveyTxId && (!existingProposal?.linkedSurveyTxId || sameSurvey);
+    const linkedSurveyDetails = canSaveLink
+      && !existingProposal?.surveyDetails
       && surveyLink.kind === GOVERNANCE_SURVEY_LINK_KIND
       && surveyLink.specVersion === "1.0.0"
-      ? await fetchLinkedSurveyDetails(surveyLink.surveyTxId)
+      ? await fetchLinkedSurveyDetails(surveyTxId).catch(() => {
+          console.warn("[Metadata] Survey details unavailable", koiosProposal.proposal_id);
+          return null;
+        })
       : null;
     const serializedLinkedSurveyDetails = linkedSurveyDetails
       ? JSON.stringify(linkedSurveyDetails)
       : null;
-    const shouldClearSurveyDetails = !surveyLink.surveyTxId;
-
-  // Always re-inject text fields for active proposals to ensure
-  // sanitized data from Koios overwrites any corrupted values.
-    const updateInfoFields: {
-      title?: string;
-      description?: string | null;
-      rationale?: string | null;
-    } = {};
-
-    if (existingProposal && existingProposal.status === ProposalStatus.ACTIVE) {
-      updateInfoFields.title = title;
-      updateInfoFields.description = description;
-      updateInfoFields.rationale = rationale;
-    }
+    const updateInfoFields = {
+      ...proposalTextUpdates(existingProposal, info),
+      ...(metadata && metadata !== existingProposal?.metadata &&
+        (!existingProposal?.metadata || (info.verified && info.complete)) &&
+        (!existingProposal?.linkedSurveyTxId || sameSurvey) && { metadata }),
+      ...(canSaveLink && !sameSurvey && { linkedSurveyTxId: surveyTxId }),
+      ...(serializedLinkedSurveyDetails && { surveyDetails: serializedLinkedSurveyDetails }),
+    };
 
   // 6. Upsert proposal (single atomic DB operation, no long transaction)
     const proposal = await withIngestionDbWrite(
@@ -415,7 +411,7 @@ export async function ingestProposalData(
             expiredEpoch: koiosProposal.expired_epoch,
             expirationEpoch: koiosProposal.expiration,
             metadata,
-            linkedSurveyTxId: surveyLink.surveyTxId,
+            linkedSurveyTxId: surveyTxId,
             surveyDetails: serializedLinkedSurveyDetails,
           },
           update: {
@@ -431,18 +427,14 @@ export async function ingestProposalData(
             droppedEpoch: koiosProposal.dropped_epoch,
             expiredEpoch: koiosProposal.expired_epoch,
             expirationEpoch: koiosProposal.expiration,
-            metadata,
-            linkedSurveyTxId: surveyLink.surveyTxId,
-            ...(serializedLinkedSurveyDetails !== null
-              ? { surveyDetails: serializedLinkedSurveyDetails }
-              : shouldClearSurveyDetails
-              ? { surveyDetails: null }
-              : {}),
             ...updateInfoFields,
           },
         })
     );
 
+    if (isUpdate && info.verified && Object.keys(updateInfoFields).length) {
+      console.log("[Metadata] Verified proposal repair", proposal.proposalId, Object.keys(updateInfoFields));
+    }
     console.log(
       `[Proposal Ingest] ${isUpdate ? "Updated" : "Created"} proposal - ` +
       `proposalId: ${proposal.proposalId}, ` +
