@@ -201,13 +201,13 @@ async function getDrepDelegatorAggregatesForEpoch(
   drepId: string
 ): Promise<{ delegatorCount: number | null; votingPower: bigint }> {
   if (SPECIAL_DREP_DELEGATORS_GUARD_ENABLED) {
-    const laneStatus = await (prisma as Prisma.TransactionClient & {
-      syncStatus: any;
-    }).syncStatus.findUnique({
+    const laneStatus = await prisma.syncStatus.findUnique({
       where: { jobName: KOIOS_HEAVY_DREP_DELEGATORS_LANE_JOB_NAME },
-      select: { isRunning: true },
+      select: { isRunning: true, expiresAt: true },
     });
-    if (laneStatus?.isRunning) {
+    // A stopped worker can leave isRunning set after its lease expires.
+    if (laneStatus?.isRunning &&
+        (laneStatus.expiresAt == null || laneStatus.expiresAt.getTime() >= Date.now())) {
       console.log(
         `[Epoch Totals] Skipping special DRep /drep_delegators fetch for ${drepId} (shared heavy lane busy)`
       );
@@ -241,14 +241,14 @@ async function getDrepDelegatorAggregatesForEpoch(
 async function getDrepVotingPowerForEpoch(
   epochNo: number,
   drepId: string
-): Promise<bigint> {
+): Promise<bigint | null> {
   const history = await listDrepVotingPowerHistory({
     epochNo,
     drepId,
     source: "ingestion.epoch-totals.special-drep-voting-power",
   });
   const lovelace = history?.[0]?.amount;
-  return lovelace ? BigInt(lovelace) : BigInt(0);
+  return lovelace == null || lovelace === "" ? null : BigInt(lovelace);
 }
 
 async function getSpecialDrepAggregatesForEpoch(
@@ -415,6 +415,12 @@ export async function syncEpochTotals(
     );
     console.log(`[Epoch Totals] epoch=${epochNo} action=create`);
   } else {
+    // A deferred or failed lookup is missing evidence, not a new measurement.
+    // Preserve real zeroes and never substitute values from a different epoch.
+    payload.drepAlwaysNoConfidenceDelegatorCount ??= existing.drepAlwaysNoConfidenceDelegatorCount;
+    payload.drepAlwaysNoConfidenceVotingPower ??= existing.drepAlwaysNoConfidenceVotingPower;
+    payload.drepAlwaysAbstainDelegatorCount ??= existing.drepAlwaysAbstainDelegatorCount;
+    payload.drepAlwaysAbstainVotingPower ??= existing.drepAlwaysAbstainVotingPower;
     const changed =
       existing.circulation !== payload.circulation ||
       existing.treasury !== payload.treasury ||
@@ -442,7 +448,14 @@ export async function syncEpochTotals(
       await withIngestionDbWrite(prisma, "epoch-totals.row.update", () =>
         prisma.epochTotals.update({
           where: { epoch: epochNo },
-          data: payload,
+          data: {
+            ...payload,
+            // Omit missing fields even if a concurrent writer updated them after our read.
+            drepAlwaysNoConfidenceDelegatorCount: drepAlwaysNoConfidenceDelegatorCount ?? undefined,
+            drepAlwaysNoConfidenceVotingPower: drepAlwaysNoConfidenceVotingPower ?? undefined,
+            drepAlwaysAbstainDelegatorCount: drepAlwaysAbstainDelegatorCount ?? undefined,
+            drepAlwaysAbstainVotingPower: drepAlwaysAbstainVotingPower ?? undefined,
+          },
         })
       );
       console.log(`[Epoch Totals] epoch=${epochNo} action=update`);
@@ -456,21 +469,7 @@ export async function syncEpochTotals(
   return {
     epoch: epochNo,
     upserted: true,
-    circulation,
-    treasury,
-    reward,
-    supply,
-    reserves,
-    delegatedDrepPower,
-    totalPoolVotePower,
-    drepAlwaysNoConfidenceDelegatorCount,
-    drepAlwaysNoConfidenceVotingPower,
-    drepAlwaysAbstainDelegatorCount,
-    drepAlwaysAbstainVotingPower,
-    startTime,
-    endTime,
-    blockCount,
-    txCount,
+    ...payload,
   };
 }
 
