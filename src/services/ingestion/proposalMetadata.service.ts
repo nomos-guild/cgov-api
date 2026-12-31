@@ -1,7 +1,5 @@
-import { fetchTxMetadataByHash } from "../txMetadata.service";
 import { fetchMetadataDocument } from "../remoteMetadata.service";
 import { isSurveyAnchor, metadataDocument, type MetadataDocument } from "../ipfsMetadata.service";
-import { extractSurveyDetails, type SurveyDetails } from "../../libs/surveyMetadata";
 import type { KoiosProposal } from "../../types/koios.types";
 
 const UNTITLED = "Untitled Proposal";
@@ -99,17 +97,6 @@ export function proposalTextUpdates(
     ...(rationale && rationale !== existing?.rationale &&
       (verified || !text(existing?.rationale)) && { rationale }),
   };
-}
-
-export async function fetchLinkedSurveyDetails(
-  surveyTxId: string
-): Promise<SurveyDetails | null> {
-  const metadata = await fetchTxMetadataByHash(surveyTxId);
-  if (!metadata) {
-    return null;
-  }
-
-  return extractSurveyDetails(metadata);
 }
 
 function hasMissingProposalInfoFields(fields: {

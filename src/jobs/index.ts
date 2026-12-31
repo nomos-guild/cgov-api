@@ -31,20 +31,15 @@ export const startAllJobs = () => {
   // Start voter power sync job (DRep and SPO voting power updates; daily at 00:08 UTC by default)
   startVoterPowerSyncJob();
 
-  // Start GitHub discovery job (weekly)
-  startDiscoverGithubJob();
-
-  // Start GitHub activity sync job (every 30 min)
-  startSyncGithubActivityJob();
-
-  // Start GitHub aggregation job (daily)
-  startAggregateGithubJob();
-
-  // Start GitHub backfill job (hourly, until all repos are backfilled)
-  startBackfillGithubJob();
-
-  // Start GitHub daily snapshot job (stars/forks for all repos)
-  startSnapshotGithubJob();
+  if (process.env.DISABLE_GITHUB_CRON !== "true") {
+    startDiscoverGithubJob();
+    startSyncGithubActivityJob();
+    startAggregateGithubJob();
+    startBackfillGithubJob();
+    startSnapshotGithubJob();
+  } else {
+    console.log("[Cron] GitHub jobs disabled via DISABLE_GITHUB_CRON");
+  }
 
   // --- Governance analytics epoch sync jobs (split for timeout isolation) ---
 
