@@ -5,10 +5,8 @@
 
 import { VoteType, VoterType } from "@prisma/client";
 import { prisma } from "../prisma";
-import { getKoiosPressureState } from "../koios";
 import { listVotes } from "../governanceProvider";
 import { fetchMetadataDocument } from "../remoteMetadata.service";
-import { fetchTxMetadataByHash } from "../txMetadata.service";
 import { isMetadata, metadataDocument, type MetadataDocument } from "../ipfsMetadata.service";
 import {
   ensureVoterExists,
@@ -21,15 +19,11 @@ import {
   shouldFailFastForDb,
 } from "./dbFailFast";
 import type { KoiosVote } from "../../types/koios.types";
-import {
-  extractSurveyResponse,
-} from "../../libs/surveyMetadata";
 import type { IngestionDbClient } from "./dbSession";
 import { withIngestionDbRead, withIngestionDbWrite } from "./dbSession";
 
 // An anchor URL alone is insufficient when the expected hash differs.
 const voteMetadataCache = new Map<string, Pick<MetadataDocument, "json" | "verified">>();
-const voteTxMetadataCache = new Map<string, Record<string, unknown> | Array<Record<string, unknown>> | null>();
 
 export interface VoteIngestionRunCache {
   proposalVotes: Map<string, KoiosVote[]>;
@@ -134,7 +128,6 @@ export interface VoteIngestionResult {
 export interface VoteIngestionOptions {
   useCache?: boolean;
   runCache?: VoteIngestionRunCache;
-  fetchSurveyMetadata?: boolean;
   prefetchedVotes?: KoiosVote[];
 }
 
@@ -242,7 +235,6 @@ function parseCheckpoint(raw: string | null | undefined): VoteIngestionCheckpoin
  */
 export function clearVoteCache() {
   voteMetadataCache.clear();
-  voteTxMetadataCache.clear();
 }
 
 /**
@@ -354,29 +346,6 @@ export async function ingestVotesForProposal(
   };
 
   try {
-    const proposalSurveyContext = await withIngestionDbRead(
-      db,
-      `vote.ingest.proposal-context.${proposalId}`,
-      () =>
-        db.proposal.findUnique({
-          where: { proposalId },
-          select: { linkedSurveyTxId: true },
-        })
-    );
-    const shouldFetchSurveyMetadata =
-      options?.fetchSurveyMetadata !== false &&
-      Boolean(proposalSurveyContext?.linkedSurveyTxId) &&
-      (process.env.KOIOS_SKIP_TX_METADATA_WHEN_DEGRADED === "false" ||
-        !getKoiosPressureState().active);
-    if (
-      proposalSurveyContext?.linkedSurveyTxId &&
-      !shouldFetchSurveyMetadata
-    ) {
-      console.log(
-        `[Vote Ingestion] action=skip proposal=${proposalId} reason=survey-metadata-disabled`
-      );
-    }
-
     console.log(
       `[Vote Ingestion] metric=vote_ingest.db_write_concurrency proposal=${proposalId} concurrency=${VOTE_INGEST_DB_CONCURRENCY}`
     );
@@ -418,7 +387,6 @@ export async function ingestVotesForProposal(
               proposalId,
               db,
               stats,
-              shouldFetchSurveyMetadata,
               storedAnchors,
               preloadedVoters
             )
@@ -825,7 +793,6 @@ async function ingestSingleVote(
   proposalId: string,
   db: IngestionDbClient,
   stats: VoteIngestionStats,
-  shouldFetchSurveyMetadata: boolean,
   storedAnchors: Map<string, StoredAnchor>,
   preloadedVoters?: Map<string, EnsureVoterResult>
 ): Promise<void> {
@@ -897,46 +864,6 @@ async function ingestSingleVote(
   // means the row has no usable rationale, so we may also fill that gap.
   const updateRationale = rationale && (!unchanged || stored?.rationale !== rationale.json) &&
     (rationale.verified || (!inline && !stored));
-  let txMetadata:
-    | Record<string, unknown>
-    | Array<Record<string, unknown>>
-    | null
-    | undefined;
-  // Guard tx_metadata calls:
-  // 1) proposal must advertise linked survey context, and
-  // 2) vote must have a tx hash.
-  if (shouldFetchSurveyMetadata && koiosVote.vote_tx_hash) {
-    txMetadata = voteTxMetadataCache.get(koiosVote.vote_tx_hash);
-    if (txMetadata === undefined) {
-      stats.metadata.attempts++;
-      try {
-        txMetadata = await fetchTxMetadataByHash(koiosVote.vote_tx_hash);
-        voteTxMetadataCache.set(koiosVote.vote_tx_hash, txMetadata);
-        if (txMetadata) {
-          stats.metadata.success++;
-        } else {
-          // Keep null cached to avoid repeated misses.
-          stats.metadata.failed++;
-        }
-      } catch (error: any) {
-        // Keep null cached to avoid repeated failing calls in this run.
-        voteTxMetadataCache.set(koiosVote.vote_tx_hash, null);
-        stats.metadata.failed++;
-        console.warn(
-          `[Vote Ingestion] Non-fatal tx_metadata failure proposal=${proposalId} tx=${koiosVote.vote_tx_hash}:`,
-          error?.message ?? error
-        );
-        txMetadata = null;
-      }
-    }
-  } else {
-    stats.metadata.skipped++;
-  }
-
-  const surveyResponse = txMetadata ? extractSurveyResponse(txMetadata) : null;
-  const surveyResponseJson = surveyResponse
-    ? JSON.stringify(surveyResponse)
-    : undefined;
 
   // 7. Upsert vote by deterministic ID.
   const voteData = {
@@ -949,9 +876,6 @@ async function ingestSingleVote(
     anchorUrl: koiosVote.meta_url ?? undefined,
     anchorHash: koiosVote.meta_hash ?? undefined,
     rationale: rationale?.json,
-    surveyResponse: surveyResponseJson,
-    surveyResponseSurveyTxId: surveyResponse?.surveyTxId,
-    surveyResponseResponderRole: surveyResponse?.responderRole,
     votedAt: koiosVote.block_time
       ? new Date(koiosVote.block_time * 1000)
       : undefined,
@@ -1024,9 +948,6 @@ export interface FrontloadVoteInput {
   anchorUrl?: string;
   anchorHash?: string;
   rationale?: string;
-  surveyResponse?: string;
-  surveyResponseSurveyTxId?: string;
-  surveyResponseResponderRole?: string;
 }
 
 /**
@@ -1035,7 +956,7 @@ export interface FrontloadVoteInput {
  *
  * Uses the same deterministic ID format as `ingestSingleVote` so when the
  * cron job eventually processes the same vote from Koios, its upsert merges
- * cleanly — filling in votingPower, responseEpoch, and votedAt.
+ * cleanly, filling in votingPower and votedAt.
  */
 export async function frontloadVote(input: FrontloadVoteInput) {
   const { txHash, proposalId, vote, voterType, voterId } = input;
@@ -1075,12 +996,9 @@ export async function frontloadVote(input: FrontloadVoteInput) {
     anchorUrl: input.anchorUrl ?? null,
     anchorHash: input.anchorHash ?? null,
     rationale: input.rationale ?? null,
-    surveyResponse: input.surveyResponse,
-    surveyResponseSurveyTxId: input.surveyResponseSurveyTxId,
-    surveyResponseResponderRole: input.surveyResponseResponderRole,
   };
 
-  return withIngestionDbWrite(prisma, "vote.frontload-survey-metadata.upsert", () =>
+  return withIngestionDbWrite(prisma, "vote.frontload.upsert", () =>
     prisma.onchainVote.upsert({
       where: { id: onchainVoteId },
       create: {
@@ -1089,23 +1007,11 @@ export async function frontloadVote(input: FrontloadVoteInput) {
       },
       update: {
         // Only update metadata fields — do not overwrite chain-authoritative
-        // fields (votingPower, responseEpoch, votedAt) that the cron may have set
+        // fields (votingPower and votedAt) that the cron may have set
         vote: frontloadData.vote,
         anchorUrl: frontloadData.anchorUrl ?? undefined,
         anchorHash: frontloadData.anchorHash ?? undefined,
         rationale: frontloadData.rationale || undefined,
-        ...(frontloadData.surveyResponse !== undefined
-          ? { surveyResponse: frontloadData.surveyResponse }
-          : {}),
-        ...(frontloadData.surveyResponseSurveyTxId !== undefined
-          ? { surveyResponseSurveyTxId: frontloadData.surveyResponseSurveyTxId }
-          : {}),
-        ...(frontloadData.surveyResponseResponderRole !== undefined
-          ? {
-              surveyResponseResponderRole:
-                frontloadData.surveyResponseResponderRole,
-            }
-          : {}),
       },
     })
   );

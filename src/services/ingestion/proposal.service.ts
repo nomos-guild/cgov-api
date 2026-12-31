@@ -1,3 +1,4 @@
+import { fetchVerifiedAnchor } from "../cip179/anchor.service";
 /**
  * Proposal Ingestion Service
  * Handles syncing proposals from Koios API to database
@@ -13,14 +14,10 @@ import {
   clearVoteCache,
 } from "./vote.service";
 import { clearVoterKoiosCaches } from "./voterIngestion.service";
-import {
-  GOVERNANCE_SURVEY_LINK_KIND,
-  parseGovernanceSurveyLink,
-} from "../../libs/surveyMetadata";
+import { parseCip179Link } from "../../libs/cip179Link";
 import { getKoiosCurrentEpoch } from "./sync-utils";
 import {
   extractProposalMetadata,
-  fetchLinkedSurveyDetails,
   proposalTextUpdates,
 } from "./proposalMetadata.service";
 import {
@@ -345,7 +342,9 @@ export async function ingestProposalData(
             rationale: true,
             metadata: true,
             linkedSurveyTxId: true,
-            surveyDetails: true,
+            linkedSurveyIndex: true,
+            metaUrl: true,
+            metaHash: true,
             status: true,
           },
         })
@@ -361,30 +360,30 @@ export async function ingestProposalData(
     // 5. Repair from verified content in the same upsert as the status update.
     const info = await extractProposalMetadata(koiosProposal, existingProposal);
     const { title, description, rationale, metadata } = info;
-    const surveyLink = parseGovernanceSurveyLink(metadata);
-    const surveyTxId = surveyLink.surveyTxId && /^[a-f0-9]{64}$/i.test(surveyLink.surveyTxId)
-      ? surveyLink.surveyTxId : null;
-    const sameSurvey = surveyTxId === existingProposal?.linkedSurveyTxId;
-    const canSaveLink = surveyTxId && (!existingProposal?.linkedSurveyTxId || sameSurvey);
-    const linkedSurveyDetails = canSaveLink
-      && !existingProposal?.surveyDetails
-      && surveyLink.kind === GOVERNANCE_SURVEY_LINK_KIND
-      && surveyLink.specVersion === "1.0.0"
-      ? await fetchLinkedSurveyDetails(surveyTxId).catch(() => {
-          console.warn("[Metadata] Survey details unavailable", koiosProposal.proposal_id);
-          return null;
-        })
-      : null;
-    const serializedLinkedSurveyDetails = linkedSurveyDetails
-      ? JSON.stringify(linkedSurveyDetails)
-      : null;
+    let surveyLink = parseCip179Link(metadata);
+    if (surveyLink.linked && !info.verified) {
+      try {
+        surveyLink = parseCip179Link(await fetchVerifiedAnchor(
+          koiosProposal.meta_url ?? null, koiosProposal.meta_hash ?? null
+        ));
+      } catch {
+        // An unavailable or unverified anchor must not replace a known good link.
+        surveyLink = { linked: true, surveyRef: null, errors: ["Anchor verification pending"] };
+      }
+    }
+    const ref = surveyLink.surveyRef;
     const updateInfoFields = {
       ...proposalTextUpdates(existingProposal, info),
       ...(metadata && metadata !== existingProposal?.metadata &&
         (!existingProposal?.metadata || (info.verified && info.complete)) &&
-        (!existingProposal?.linkedSurveyTxId || sameSurvey) && { metadata }),
-      ...(canSaveLink && !sameSurvey && { linkedSurveyTxId: surveyTxId }),
-      ...(serializedLinkedSurveyDetails && { surveyDetails: serializedLinkedSurveyDetails }),
+        (!existingProposal?.linkedSurveyTxId || ref?.txId === existingProposal.linkedSurveyTxId || info.verified) &&
+        { metadata }),
+      ...(koiosProposal.meta_url && koiosProposal.meta_url !== existingProposal?.metaUrl &&
+        { metaUrl: koiosProposal.meta_url }),
+      ...(koiosProposal.meta_hash && koiosProposal.meta_hash !== existingProposal?.metaHash &&
+        { metaHash: koiosProposal.meta_hash }),
+      ...(ref && (ref.txId !== existingProposal?.linkedSurveyTxId || ref.index !== existingProposal?.linkedSurveyIndex) &&
+        { linkedSurveyTxId: ref.txId, linkedSurveyIndex: ref.index }),
     };
 
   // 6. Upsert proposal (single atomic DB operation, no long transaction)
@@ -411,8 +410,10 @@ export async function ingestProposalData(
             expiredEpoch: koiosProposal.expired_epoch,
             expirationEpoch: koiosProposal.expiration,
             metadata,
-            linkedSurveyTxId: surveyTxId,
-            surveyDetails: serializedLinkedSurveyDetails,
+            metaUrl: koiosProposal.meta_url ?? null,
+            metaHash: koiosProposal.meta_hash ?? null,
+            linkedSurveyTxId: surveyLink.surveyRef?.txId ?? null,
+            linkedSurveyIndex: surveyLink.surveyRef?.index ?? null,
           },
           update: {
             // Only update mutable fields

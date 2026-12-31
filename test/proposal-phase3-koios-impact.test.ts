@@ -27,8 +27,8 @@ jest.mock("../src/services/koios", () => ({
   getKoiosPressureState: () => mockGetKoiosPressureState(),
 }));
 
-import { runProposalDownstreamPipeline } from "../src/services/ingestion/proposalPipeline";
 import { prisma } from "../src/services/prisma";
+import { runProposalDownstreamPipeline } from "../src/services/ingestion/proposalPipeline";
 
 describe("proposal phase 3 koios impact", () => {
   beforeEach(() => {

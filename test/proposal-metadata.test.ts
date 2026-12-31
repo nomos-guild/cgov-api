@@ -1,14 +1,12 @@
 import { ingestProposalData } from "../src/services/ingestion/proposal.service";
 import axios from "axios";
 import { blake2bHex } from "blakejs";
-import { fetchTxMetadataByHash } from "../src/services/txMetadata.service";
 
 jest.mock("../src/services/prisma", () => ({
   prisma: {},
   getDbPressureState: () => ({ active: false }),
 }));
 jest.mock("axios", () => ({ get: jest.fn() }));
-jest.mock("../src/services/txMetadata.service", () => ({ fetchTxMetadataByHash: jest.fn() }));
 jest.mock("../src/services/ingestion/proposalPipeline", () => ({
   runProposalDownstreamPipeline: jest.fn(async () => ({
     votes: { success: true, stats: {} }, votingPower: { success: true },
@@ -16,11 +14,10 @@ jest.mock("../src/services/ingestion/proposalPipeline", () => ({
 }));
 
 const remote = axios.get as jest.Mock;
-const survey = fetchTxMetadataByHash as jest.Mock;
 const raw = { body: { title: "Title", abstract: "Summary", rationale: "Reasons" } };
 const active = {
   status: "ACTIVE", title: "Good", description: "Existing", rationale: "Keep",
-  metadata: null, linkedSurveyTxId: "a".repeat(64), surveyDetails: "{}",
+  metadata: null, linkedSurveyTxId: "a".repeat(64), linkedSurveyIndex: 0,
 };
 const digest = (json: string) => blake2bHex(Buffer.from(json), undefined, 32);
 const gateway = "https://test.myfilebase.com";
@@ -51,7 +48,6 @@ beforeEach(() => {
   seq++;
   process.env = { ...previousEnv, IPFS_PRIMARY_GATEWAY: gateway, IPFS_FALLBACK_GATEWAY: "" };
   remote.mockReset();
-  survey.mockReset();
 });
 afterEach(() => { process.env = previousEnv; });
 
@@ -60,7 +56,7 @@ it.each([null, "<html>Just a moment...</html>", { body: {} }, { error: "denied" 
     reply(typeof response === "string" ? response : JSON.stringify(response));
     const { update } = await sync({ ...active, metadata: '{"body":{"title":"Good"}}' });
     expect(update.status).toBe("ACTIVE");
-    for (const key of ["title", "description", "rationale", "metadata", "linkedSurveyTxId", "surveyDetails"]) {
+    for (const key of ["title", "description", "rationale", "metadata", "linkedSurveyTxId", "linkedSurveyIndex"]) {
       expect(update).not.toHaveProperty(key);
     }
   }
@@ -96,14 +92,13 @@ it("keeps partial inline text on a timeout without overwriting an existing docum
   expect(update).not.toHaveProperty("metadata");
 });
 
-it("preserves a survey-only anchor when its transaction lookup fails", async () => {
+it("preserves legacy anchor bytes without treating them as a v5 link", async () => {
   const link = { kind: "cardano-governance-survey-link", specVersion: "1.0.0", surveyTxId: active.linkedSurveyTxId };
   reply(JSON.stringify(link));
-  survey.mockRejectedValue(new Error("Koios unavailable"));
   const { create, update } = await sync(null, undefined, digest(JSON.stringify(link)));
-  expect(create.linkedSurveyTxId).toBe(link.surveyTxId);
-  expect(update).not.toHaveProperty("surveyDetails");
-  expect(survey).toHaveBeenCalledTimes(1);
+  expect(create.metadata).toBe(JSON.stringify(link));
+  expect(create.linkedSurveyTxId).toBeNull();
+  expect(update).not.toHaveProperty("linkedSurveyIndex");
 });
 
 it("repairs a complete but incorrect document on conflict and reuses the original bytes next sync", async () => {
